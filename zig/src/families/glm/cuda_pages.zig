@@ -206,10 +206,13 @@ pub const Pages = struct {
         return slot < p.used.len;
     }
 
-    /// Whether a request's pages fit now and a paged sequence is free for it.
-    pub fn fits(p: *const Pages, prompt: usize, max_tokens: usize) bool {
+    /// Whether pages and a slot fit, reclaiming idle snapshot co-ownership only under the combined opt-in.
+    pub fn fits(p: *Pages, prompt: usize, max_tokens: usize) bool {
         const n = need(p.layout, prompt, max_tokens);
-        for (p.used) |u| if (!u) return p.pool.fitsAny(n); // past a class: the lane host refuses it (kvNeed)
+        for (p.used) |u| if (!u) {
+            if (p.pool.fitsAny(n)) return true; // past a class: the lane host refuses it (kvNeed)
+            return p.prompts != null and @import("cuda_snapshot_refs.zig").active(p.e) and p.pool.reclaim(n);
+        };
         return false;
     }
 
