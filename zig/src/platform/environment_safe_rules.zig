@@ -83,4 +83,5 @@ pub const rules = [_]Rule{
     .{ .name = "FZ_BATCH_MTP_SERIAL", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 gives each stream its own draft buffers; default 0)" },
     .{ .name = "FZ_VERIFY_OVERLAP", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (0 verifies on a serial encoder; default 1)" },
     .{ .name = "FZ_SETTLE_SYNC", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (set drops the cross-round fence; default unset)" },
+    .{ .name = "TF_GLM_NVFP4_PROMPT_R3", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0): GLM CUDA routed NVFP4 prompt uses three blocks per SM with two 32-input stages" },
 };
