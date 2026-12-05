@@ -59,6 +59,7 @@ const P = struct {
             var g = try G.load(a, b, c, problem, .hf);
             if (profileEvery()) |every| g.profile = .{ .every = every };
             g.ple_readahead = pleReadahead();
+            if (try @import("sys").environment.read(?u32, "TF_QWEN4_METAL_PROJECTION", null) != null) g.projection_body = .scalar;
             return g;
         }
     };
