@@ -52,6 +52,7 @@ pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
     // the shared qwen27 DFlash files' own tests, which ran inside the family module before it imported them by name
     const shared = b.addRunArtifact(b.addTest(.{ .root_module = m.import_table.get("qwen27_dflash").? }));
     const step = b.step("test-qwen4-host", "Qwen4 explicit config admission and synthetic graph contracts");
+    @import("qwen4_moe_decode_host.zig").steps(b, parent, step);
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     step.dependOn(&shared.step);
     const mapped_step = b.step("test-qwen4-admission-host", "Real Metal plans reserve mapped lexical RAM and preserve explicit capacities");
