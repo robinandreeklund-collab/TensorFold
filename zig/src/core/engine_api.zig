@@ -313,6 +313,7 @@ pub const Open = struct {
     /// --recall: the server attaches Recall's record once the engine loads; an engine that reads none refuses first.
     recall: bool = false,
     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
+    kv_int8: bool = false, // --kv-cache int8: symmetric per-token per-head int8 KV cache with fp32 scales (Qwen4 CUDA)
     prompt_int8: bool = false, // --prompt-precision int8: prompt matmuls on int8 activations (Options taking prompt_int8)
     /// --device and --segments (CUDA); null: the backend's environment fallback, then its default.
     device: ?u32 = null,
@@ -436,6 +437,8 @@ pub const Engine = struct {
         encode_voice: ?*const fn (ctx: *anyopaque, gpa: Allocator, wav: []const u8) EncodeVoiceError![][10]i32 = null,
         /// Folded Memory Weights v3 synchronous op on the engine thread; null when not attached.
         memory_op: ?*const fn (ctx: *anyopaque, op: *const MemoryOp) MemoryResult = null,
+        /// Server in-flight request counter for burst arrival coalescing; null when unset.
+        arriving: ?*const fn (ctx: *anyopaque, count: ?*const std.atomic.Value(i64)) void = null,
     };
 
     pub fn info(e: Engine) Info {
@@ -535,6 +538,11 @@ pub const Engine = struct {
     pub fn memoryOp(e: Engine, op: *const MemoryOp) MemoryResult {
         const f = e.vtable.memory_op orelse return .{ .err = "folded memory weights are not supported by this engine" };
         return f(e.ctx, op);
+    }
+
+    /// Attaches the server's in-flight request preparation counter for arrival coalescing; null detaches.
+    pub fn attachArriving(e: Engine, count: ?*const std.atomic.Value(i64)) void {
+        if (e.vtable.arriving) |f| f(e.ctx, count);
     }
 };
 

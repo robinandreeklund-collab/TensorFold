@@ -61,20 +61,44 @@ test "Qwen4 frames: every partial keep and rejection picks its exact frame; anot
     for (0..5) |keep| {
         try s.reset();
         try stateIs(&s, 0);
+        const before_begin = b.copies;
         try s.begin(4);
+        // Zero-copy begin: current is read-only during forward.
+        try std.testing.expectEqual(before_begin, b.copies);
         try complete(&s, &.{ 1, 2, 3, 4 });
+        const before_keep = b.copies;
         try s.keep(keep);
+        if (keep == 0 or keep == 4) try std.testing.expectEqual(before_keep, b.copies);
         try std.testing.expectEqual(keep, s.pos);
         try stateIs(&s, if (keep == 0) 0 else @intCast(16 + keep));
         try std.testing.expectEqualSlices(u32, (&[_]u32{ 1, 2, 3, 4 })[0..keep], s.history());
         try stateIs(&other, 0);
         try std.testing.expectEqual(@as(usize, 0), other.pos);
     }
+    const before_abort = b.copies;
     try s.begin(2);
     try complete(&s, &.{ 5, 6 });
     try s.abort();
+    try std.testing.expectEqual(before_abort, b.copies);
     try std.testing.expectEqual(@as(usize, 4), s.pos);
     try stateIs(&s, 20);
+}
+test "Qwen4 frames: window=1 base decode performs zero begin/keep copies via ping-pong swap" {
+    var problem: cfg.Problem = .{};
+    var c = try cfg.parse(a, @embedFile("fixtures/tiny-dense.json"), &problem);
+    defer c.deinit();
+    var b: Backend = .{};
+    var s = try State.open(a, &b, &c, 32, 1, std.math.maxInt(u64));
+    defer s.close() catch unreachable;
+    try s.reset();
+    for (0..6) |step_i| {
+        try s.begin(1);
+        try complete(&s, &.{@intCast(step_i + 1)});
+        try s.keep(1);
+        try stateIs(&s, 17);
+        try std.testing.expectEqual(step_i + 1, s.pos);
+    }
+    try std.testing.expectEqual(@as(usize, 0), b.copies);
 }
 test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drains preserve ownership" {
     var p: cfg.Problem = .{};
@@ -95,15 +119,12 @@ test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drain
     s.poison();
     try s.abort();
     try stateIs(&s, 0);
-    b.fail_copy = true;
-    try std.testing.expectError(error.PlantedCopy, s.begin(1));
-    try std.testing.expectError(error.Qwen4StateMissingBase, s.abort());
-    b.fail_copy = false;
+    // Interior partial keep still fails closed on planted copy fault and recovers via abort.
     try s.reset();
-    try s.begin(1);
-    try complete(&s, &.{7});
+    try s.begin(4);
+    try complete(&s, &.{ 1, 2, 3, 4 });
     b.fail_copy = true;
-    try std.testing.expectError(error.PlantedCopy, s.keep(1));
+    try std.testing.expectError(error.PlantedCopy, s.keep(2));
     try std.testing.expectError(error.Qwen4StatePhase, s.begin(1));
     b.fail_copy = false;
     try s.abort();

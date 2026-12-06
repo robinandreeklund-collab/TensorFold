@@ -17,8 +17,8 @@ pub const Namespace = enum {
     }
 };
 pub const Shape = struct { rank: u8, dims: [3]usize = @splat(1) };
-pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, fp8_table, bf16_table, table_scale };
-pub const PackedPle = enum { scaled_fp8, bf16 };
+pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, fp8_table, bf16_table, int8row_table, table_scale };
+pub const PackedPle = enum { scaled_fp8, bf16, int8row };
 pub const SharedExpert = enum { safetensors, tfp6 };
 pub const Want = struct { role: Role, shape: Shape, recipe: quant.Recipe = .{} };
 pub const Stats = struct { tensors: usize = 0, matrices: usize = 0, packed_ple: PackedPle = .scaled_fp8, shared_expert: SharedExpert = .safetensors };
@@ -133,7 +133,7 @@ fn Walker(comptime Sink: type) type {
             const rows = try ngram.tableRows(c.ngram_vocab, heads, w.ple_ordinal, c.ngram_divisor);
             if (c.experts > 0) {
                 const shard_rows = try packedShardRows(rows, c.ngram_parts, w.p);
-                const storage: Role = if (w.packed_ple == .bf16) .bf16_table else .fp8_table;
+                const storage: Role = switch (w.packed_ple) { .bf16 => .bf16_table, .scaled_fp8 => .fp8_table, .int8row => .int8row_table };
                 for (0..c.ngram_parts) |i| {
                     var tail: [96]u8 = undefined;
                     try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}), storage, &.{ shard_rows, c.ple_dim / heads });

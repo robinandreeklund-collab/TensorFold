@@ -191,6 +191,7 @@ fn park(m: *Manager) void {
         m.stub = stub;
         m.parked = true;
     }
+    srv.detachArriving();
     srv.load.detach(false); // the resident engine stops writing before it closes; unknown, not parked, until closed
     srv.engine = m.stub.?.engine();
     srv.stopKeepalive(); // each resident cycle owns a fresh ticker; it must stop before this engine closes
@@ -274,6 +275,7 @@ pub fn reload(m: *Manager, srv: *server_mod.Server, reply: Allocator, problem_ou
     srv.engine = opened.engine;
     srv.info = info;
     if (srv.witness) |w| w.bump(info); // the new engine's facts and epoch publish under one lock; its hashing starts
+    srv.attachArriving(opened.engine);
     srv.load.attach(opened.engine); // only the engine that serves publishes: a failed candidate never attached
     srv.keepalive = keepalive;
     m.re.replace(m.re.ctx, opened, scratch); // shutdown closes this engine, not the long-gone startup one

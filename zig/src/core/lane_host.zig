@@ -95,6 +95,10 @@ pub const LaneHost = struct {
     capacity: ?load.Source = null, // how the engine holds KV, set before start; null: no capacity group
     kv: ?@import("kv_ledger.zig").Ledger = null, // Info.ledger's budget or the paged pool's (lane_host_ledger.zig)
     trace: ?*lane_trace.Trace = null, // TF_LANE_TRACE=<file>, read once at start (unless set before); null: no trace
+    runtime_opt: bool = true, // TF_RUNTIME_OPT=0 restores baseline status publish and fill scheduling
+    arriving: ?*const std.atomic.Value(i64) = null, // server's in-flight request preparation count
+    defer_publish: bool = false, // suppresses per-stream status.publish inside a batched completion loop
+    deferred_drafts: ?*@import("lane_host_fill_opt.zig").DeferredDrafts = null, // burst initial-hold batcher
 
     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
 
@@ -107,7 +111,7 @@ pub const LaneHost = struct {
         var shown = info_.ofLanes();
         shown.draft_kv = shown.draft_kv orelse core.cfg.draft_kv;
         shown.draft_sources = shown.draft_sources.ofLanes(core.cfg, shown.lanes);
-        return .{ .gpa = gpa, .io = io, .core = core, .info_ = shown, .share = fill.decodeShare.resolved(info_.decode_share, info_.default_decode_share), .decode_cap = fill.decodeShare.capped(info_.decode_share, info_.default_decode_share), .prefix = .fromEnv(), .priority_age_ns = @import("lane_host_admit.zig").ageFromEnv(), .pressure = .fromEnv(), .srpt = .fromEnv(), .kv = ledger.of(info_) };
+        return .{ .gpa = gpa, .io = io, .core = core, .info_ = shown, .share = fill.decodeShare.resolved(info_.decode_share, info_.default_decode_share), .decode_cap = fill.decodeShare.capped(info_.decode_share, info_.default_decode_share), .prefix = .fromEnv(), .priority_age_ns = @import("lane_host_admit.zig").ageFromEnv(), .pressure = .fromEnv(), .srpt = .fromEnv(), .kv = ledger.of(info_), .runtime_opt = @import("runtime_opt.zig").enabled() };
     }
     /// A paged family's pool counts in this host's ledger, the only test its promises pass (#1943); before `start`.
     pub fn countPool(h: *LaneHost, pool: anytype) error{PoolHasHost}!void {
@@ -178,6 +182,7 @@ pub const LaneHost = struct {
         .drain = rows_host.drain,
         .load = load.attach,
         .memory_op = memory_host.call,
+        .arriving = attachArriving,
     };
 
     const scored_vtable: Engine.VTable = blk: {
@@ -284,15 +289,32 @@ pub const LaneHost = struct {
         return false;
     }
 
+    fn attachArriving(ctx: *anyopaque, count: ?*const std.atomic.Value(i64)) void {
+        const h = self(ctx);
+        h.lock();
+        h.arriving = count;
+        h.unlock();
+    }
+
+    pub const Delivered = struct { total: usize = 0, decode: usize = 0 };
+
+    /// Emits newly committed tokens without locking status; caller aggregates counts via `status.noteDecodedBatch`.
+    pub fn sendDeferred(h: *LaneHost, job: *Job) Delivered {
+        _ = h;
+        const emitted = job.stream.emitted();
+        if (emitted.len <= job.delivered) return .{};
+        if (job.stream.logprobs != null) emit(job, .{ .logprobs = job.stream.rows.items[job.delivered..emitted.len] });
+        emit(job, .{ .tokens = emitted[job.delivered..] });
+        const n = emitted.len - job.delivered;
+        const first = job.delivered == 0;
+        job.delivered = emitted.len;
+        return .{ .total = n, .decode = n - @intFromBool(first and n > 0) };
+    }
+
     /// Hands a stream the tokens its rounds committed since the last delivery (their logprob rows first).
     pub fn send(h: *LaneHost, job: *Job) void {
-        const emitted = job.stream.emitted();
-        if (emitted.len > job.delivered) {
-            if (job.stream.logprobs != null) emit(job, .{ .logprobs = job.stream.rows.items[job.delivered..emitted.len] });
-            emit(job, .{ .tokens = emitted[job.delivered..] });
-            status.noteDecoded(h, emitted.len - job.delivered, job.delivered == 0);
-            job.delivered = emitted.len;
-        }
+        const d = h.sendDeferred(job);
+        if (d.total > 0) status.noteDecoded(h, d.total, d.decode < d.total);
     }
 
     /// Sends a stream's new tokens; true once it has finished and left the lists a status read walks.
@@ -301,6 +323,12 @@ pub const LaneHost = struct {
         if (!job.stream.finished) return false;
         h.remove(job);
         @import("lane_host_status.zig").publish(h); // the job left the list before the event
+        h.finishStream(job);
+        return true;
+    }
+
+    /// Completes a finished stream already removed from `admitted` and published to status readers.
+    pub fn finishStream(h: *LaneHost, job: *Job) void {
         const reason: Reason = switch (job.stream.reason) {
             .length => .length,
             .cancelled => .cancelled,
@@ -308,7 +336,6 @@ pub const LaneHost = struct {
             else => .stop,
         };
         h.finish(job, reason, job.stream.problem);
-        return true;
     }
 
     pub fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) void {
@@ -481,7 +508,7 @@ pub const LaneHost = struct {
         job.prefilled = done;
         load.credit(h, job);
         h.unlock();
-        @import("lane_host_status.zig").publish(h); // the fill ends here
+        if (!h.defer_publish) @import("lane_host_status.zig").publish(h); // the fill ends here
         rows_host.prefilled(h, filled_new, done - began);
         job.reported();
         if (job.memory_snap == null and job.request.scope == 0) if (h.cache) |store| {
@@ -541,7 +568,6 @@ pub const LaneHost = struct {
         @import("lane_host_run.zig").run(h);
     }
 };
-
 test {
     _ = @import("lane_trace.zig");
     _ = @import("lane_host_decode_share_test.zig");

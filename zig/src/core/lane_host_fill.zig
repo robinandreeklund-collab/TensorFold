@@ -4,6 +4,7 @@ const LaneHost = @import("lane_host.zig").LaneHost;
 const load = @import("lane_host_load.zig");
 const ends = @import("lane_host_end.zig");
 const lane_trace = @import("lane_trace.zig");
+const many = @import("lane_host_fill_many.zig");
 pub const decodeShare = @import("lane_host_decode_share.zig"); // --decode-share: the flag/env/default resolution and its tests
 
 pub const preference_rounds = 8;
@@ -27,21 +28,22 @@ fn pick(h: *const LaneHost, among: enum { all, short, long }) ?usize {
             found = i;
             continue;
         };
-        const best = h.filling.items[at];
-        const aged = j.fill_wait >= preference_rounds;
-        const best_aged = best.fill_wait >= preference_rounds;
-        if (aged != best_aged) {
-            if (aged) found = i;
-        } else if (aged) {
-            if (j.fill_wait > best.fill_wait) found = i;
-        } else if (j.request.background != best.request.background) {
-            if (!j.request.background) found = i;
-        } else if (remaining(h, j) < remaining(h, best)) found = i;
+        if (better(h, j, h.filling.items[at])) found = i;
     }
     return found;
 }
 
-fn remaining(h: *const LaneHost, j: *const LaneHost.Job) u64 {
+/// Whether fill `j` goes before `best`: aged past preference first, then foreground, then less work left.
+pub fn better(h: *const LaneHost, j: *const LaneHost.Job, best: *const LaneHost.Job) bool {
+    const aged = j.fill_wait >= preference_rounds;
+    const best_aged = best.fill_wait >= preference_rounds;
+    if (aged != best_aged) return aged;
+    if (aged) return j.fill_wait > best.fill_wait;
+    if (j.request.background != best.request.background) return !j.request.background;
+    return remaining(h, j) < remaining(h, best);
+}
+
+pub fn remaining(h: *const LaneHost, j: *const LaneHost.Job) u64 {
     const completed = if (j.fill_began and h.core.backend.vtable.reports_fill)
         @max(j.stream.cached, j.stream.fill_at.load(.monotonic))
     else if (!j.fill_began and !j.stream.reuse_failed)
@@ -68,6 +70,7 @@ pub const Share = struct {
     policy: Policy = .stock,
     tokens: u32 = default_tokens, // TENSORFOLD_PREFILL_TOKENS: a policy's rows a visit, clamped to [min_tokens, max_tokens]
     call_rows: u32 = 0, // the row hint policyRun set for the call in flight (capRows); 0 outside its calls
+    together: bool = true, // TENSORFOLD_PREFILL_TOGETHER=0 disables shared fill calls (lane_host_fill_many.zig)
     defaulted: bool = false, // the share came from an engine default
     env_share: bool = false, // the env's TENSORFOLD_PREFILL_SHARE is set
 
@@ -92,6 +95,9 @@ pub const Share = struct {
         if (environment.rawText("TENSORFOLD_PREFILL_TOKENS")) |text| {
             const n: u32 = environment.value(u32, "TENSORFOLD_PREFILL_TOKENS", text, 0) catch @intCast(budget(text));
             s.tokens = if (n == 0) default_tokens else std.math.clamp(n, min_tokens, max_tokens);
+        }
+        if (environment.rawText("TENSORFOLD_PREFILL_TOGETHER")) |raw| {
+            if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) s.together = false;
         }
         return s;
     }
@@ -140,6 +146,15 @@ pub fn run(h: *LaneHost) void {
     if (h.filling.items.len == 0 or runnable(h) == 0) h.share.debt_ns = 0; // owed to streams that ended or paused: no one's
     if (h.filling.items.len == 0) return;
     if (h.share.policy != .stock) return policyRun(h); // opt-in only; the default path below
+    const opt = @import("lane_host_fill_opt.zig");
+    const had_live = runnable(h) > 0;
+    var deferred: opt.DeferredDrafts = .{};
+    const prev_deferred = h.deferred_drafts;
+    if (h.runtime_opt and h.core.backend.defer_initial_draft and h.core.cfg.family_mtp) h.deferred_drafts = &deferred;
+    defer {
+        h.deferred_drafts = prev_deferred;
+        deferred.flush(h);
+    }
     const budget = h.share.rows;
     var used: u64 = 0; // rows filled while a stream could decode: the budget counts no others
     // an aged long prompt's step first, when due: under a budget, short arrivals could spend every visit's rows
@@ -163,9 +178,23 @@ pub fn run(h: *LaneHost) void {
         between(h);
     }
     if (first != null or (budget > 0 and used >= budget)) return; // one long step a visit at most, as before
-    const at = pick(h, .long) orelse return;
+    const at0 = pick(h, .long) orelse return;
     if (!due(h)) return;
-    _ = longStep(h, at);
+    const burst_long = h.runtime_opt and !had_live and budget == 0 and (h.share.p >= 1 or h.share.defaulted) and !h.srpt.on and opt.longCount(h) >= 2;
+    if (!burst_long) {
+        _ = longStep(h, at0);
+        return;
+    }
+    var long_rows: u64 = 0;
+    var steps: usize = 0;
+    const max_steps: usize = @max(@as(usize, h.info_.lanes) * 4, 8);
+    while (steps < max_steps and long_rows < opt.long_burst_max_rows) : (steps += 1) {
+        if (pick(h, .short) != null or !due(h) or h.closing.load(.acquire)) break;
+        const at = pick(h, .long) orelse break;
+        const rows = longStep(h, at);
+        if (rows != std.math.maxInt(u64)) long_rows +|= rows else break;
+        between(h);
+    }
 }
 
 /// TENSORFOLD_PREFILL_POLICY=fcfs: short prompts as by default (no budget), then one chunk of the oldest long prompt.
@@ -212,7 +241,9 @@ fn fillAt(h: *LaneHost, at: usize) void {
     job.fill_began = true;
     load.calling(h, job);
     const cap = capRows(h, remaining(h, job)); // the engine's default caps only past the threshold rows
-    const done = h.core.fillStreamCommitted(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap) catch |e| {
+    const defer_draft = if (h.deferred_drafts) |d| (h.filling.items.len > 1 or d.len > 0) else false;
+    var needs_draft = false;
+    const done = h.core.fillStreamCommittedDeferred(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap, defer_draft, &needs_draft) catch |e| {
         if (h.trace != null) line.failed(job.stream.fill_at.load(.monotonic));
         _ = switch (e) {
             error.Cancelled => h.cancel(job),
@@ -224,6 +255,7 @@ fn fillAt(h: *LaneHost, at: usize) void {
         };
         return;
     };
+    if (needs_draft) if (h.deferred_drafts) |d| d.push(h, &job.stream);
     // a backend restores a kept state in its pass's first call: the store gets it back now, not at the pass's end
     if (first and restoreSettled(&job.stream)) job.reported();
     if (job.refusesHandover()) { // #2349: before any round can send a token of the fresh prefill
@@ -251,7 +283,7 @@ pub fn step(h: *LaneHost, at: usize) u64 {
     const job = h.filling.items[at];
     job.reborrow(); // a first call's kept state borrowed again first: its rows are counted from what it resumes
     const before = remaining(h, job);
-    fillAt(h, took(h, at));
+    if (!many.wanted(h) or !many.step(h, at)) fillAt(h, took(h, at));
     // the call can finish, cancel or requeue the job: it is read again only while it is still filling
     const after = for (h.filling.items) |j| {
         if (j == job) break remaining(h, j);
@@ -296,7 +328,7 @@ fn srptStep(h: *LaneHost, at: usize, decoding: bool) u64 {
 }
 
 /// A prompt whose whole pass is at most `short_rows` rows (a long prompt's last rows are not).
-fn short(j: *const LaneHost.Job) bool {
+pub fn short(j: *const LaneHost.Job) bool {
     return j.stream.prompt_len -| j.stream.cached <= Share.short_rows;
 }
 
@@ -322,44 +354,8 @@ pub fn runnable(h: *const LaneHost) usize {
     return n;
 }
 
-test "a share of 0.5 owes the decoders a step's time; 1 owes nothing; rounds pay it down" {
-    var s: Share = .{ .p = 0.5 };
-    s.stepped(1000, true);
-    try std.testing.expectEqual(@as(i64, 1000), s.debt_ns);
-    s.stepped(1000, false);
-    try std.testing.expectEqual(@as(i64, 1000), s.debt_ns);
-    s.rounded(400);
-    s.rounded(800);
-    try std.testing.expectEqual(@as(i64, 0), s.debt_ns);
-    var one: Share = .{};
-    one.stepped(1000, true);
-    try std.testing.expectEqual(@as(i64, 0), one.debt_ns);
-    var q: Share = .{ .p = 0.25 };
-    q.stepped(1000, true);
-    try std.testing.expectEqual(@as(i64, 3000), q.debt_ns);
-}
-
-test "a share below the floor, NaN and inf fall back to 1; the floor and 1 stand" {
-    for ([_][]const u8{ "1e-12", "0.0099", "0", "-0.5", "nan", "inf", "-inf", "2", "x", "" }) |text| try std.testing.expectEqual(@as(f64, 1), Share.fromText(text).p);
-    try std.testing.expectEqual(@as(f64, 0.01), Share.fromText("0.01").p);
-    try std.testing.expectEqual(@as(f64, 1), Share.fromText("1").p);
-}
-
-test "prefill service: TENSORFOLD_PREFILL_BUDGET is whole rows; unset, 0 or anything else is none, main's order" {
-    for ([_][]const u8{ "", "0", "x", "-512", "+512", "5e2", "4294967296" }) |text| try std.testing.expectEqual(@as(u64, 0), Share.budget(text));
-    try std.testing.expectEqual(@as(u64, 512), Share.budget("512"));
-    try std.testing.expectEqual(@as(u64, 1), Share.budget(" 1\t"));
-    try std.testing.expectEqual(@as(u64, 0), (Share{}).rows);
-}
-
-test "a step's debt saturates instead of overflowing" {
-    var s: Share = .{ .p = Share.min_share };
-    s.stepped(std.math.maxInt(i64), true);
-    try std.testing.expect(s.debt_ns > 0);
-    s.stepped(std.math.maxInt(i64), true);
-    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), s.debt_ns);
-    s.rounded(1000);
-    try std.testing.expect(s.debt_ns < std.math.maxInt(i64));
+test {
+    _ = @import("lane_host_fill_unit_test.zig");
 }
 
 test "prefill service: charge respects restored floors, stale progress and terminal removal" {

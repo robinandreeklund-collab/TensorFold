@@ -11,6 +11,7 @@ pub const recall = @import("recall.zig");
 pub const recall_store = @import("recall_store.zig");
 pub const sampling = @import("sampling.zig");
 pub const sampling_row = @import("sampling_row.zig");
+pub const sampling_wide = @import("sampling_wide.zig");
 pub const penalty_rows = @import("penalty_rows.zig"); // presence and frequency entries for GPU and host draws
 pub const fill = @import("fill.zig");
 pub const prefill_widths = @import("prefill_widths.zig");

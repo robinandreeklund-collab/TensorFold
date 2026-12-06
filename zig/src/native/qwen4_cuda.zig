@@ -10,6 +10,7 @@ const P = struct {
     const Self = @This();
     pub const Engine = F.engine.Engine(G);
     pub const Drawer = F.cuda_draw.Drawer(C, L, B);
+    pub const Drafter = F.cuda_dflash2.Drafter(C, Engine, L);
     a: std.mem.Allocator,
     driver: C.Driver,
     context: C.Context,
@@ -30,6 +31,7 @@ const P = struct {
         return p;
     }
     pub fn defaultContext(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const F.Config) usize {
+        if (@hasDecl(G, "usesFitq") and G.usesFitq(a, io, dir)) return F.serve_context.tfp6_cuda_default;
         if (@hasDecl(G, "usesTfp6") and c.experts > 0) {
             if (G.usesTfp6(a, io, dir)) return F.serve_context.tfp6_cuda_default;
         }
@@ -44,7 +46,7 @@ const P = struct {
     }
     const Loader = struct {
         pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, problem: *F.Problem) !G {
-            return G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple }, .hf);
+            return G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple, .kv8 = C.kernels.qwen4_kv8, .dflash2 = C.kernels.qwen4_dflash2 }, .hf);
         }
     };
     pub fn loader(_: *Self) Loader {
@@ -52,6 +54,9 @@ const P = struct {
     }
     pub fn drawer(p: *Self, _: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
         return Drawer.load(&p.storage, vocab, rows, streams, C.kernels.sample, C.kernels.torch_argmax);
+    }
+    pub fn openDrafter(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, e: *Engine) !*Drafter {
+        return Drafter.open(a, io, dir, e, C.kernels.qwen4_dflash2);
     }
     pub fn healthy(p: *const Self) bool {
         return p.context.healthy();
@@ -76,7 +81,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
         problem.* = why;
         return null;
     }
-    if (F.native_host.refusal(o)) |why| {
+    if (F.native_host.refusalFor(o, .cuda)) |why| {
         problem.* = why;
         return null;
     }

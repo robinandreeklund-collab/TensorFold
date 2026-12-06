@@ -128,6 +128,11 @@ pub const Snapshot = struct {
 pub fn publish(h: *LaneHost) void {
     h.lock();
     defer h.unlock();
+    publishLocked(h);
+}
+
+/// Publishes the snapshot while the caller already holds the host mutex.
+pub fn publishLocked(h: *LaneHost) void {
     var tmp: api.Status = .{};
     fillTotals(h, &tmp);
     const slot = (h.st.snap.slot + 1) % 2;
@@ -206,31 +211,66 @@ pub fn noteDecoded(h: *LaneHost, n: usize, first: bool) void {
     publish(h);
 }
 
+/// Records `total` tokens delivered across a round (`decode` excluding first tokens) and optionally publishes once.
+pub fn noteDecodedBatch(h: *LaneHost, total: usize, decode: usize, do_publish: bool) void {
+    if (total == 0) {
+        if (do_publish) publish(h);
+        return;
+    }
+    const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    h.lock();
+    defer h.unlock();
+    var keep: usize = 0;
+    for (h.decoded.items) |m| {
+        if (m.at < now - window_ns) continue;
+        h.decoded.items[keep] = m;
+        keep += 1;
+    }
+    h.decoded.shrinkRetainingCapacity(keep);
+    h.decoded.append(h.gpa, .{ .at = now, .tokens = total }) catch {};
+    h.load.decode += decode;
+    if (do_publish) {
+        updateLiveLocked(h);
+        publishLocked(h);
+    }
+}
+
 /// Each started stream's context and generated tokens, for the next status read.
 pub fn noteLive(h: *LaneHost) void {
+    if (h.runtime_opt) {
+        h.lock();
+        defer h.unlock();
+        updateLiveLocked(h);
+        publishLocked(h);
+        return;
+    }
     {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        h.st.live_tokens.clearRetainingCapacity();
-        h.st.live_generated = 0;
-        const now_ms = @import("rows_io.zig").wallMs();
-        if (h.cache) |s| {
-            if (h.st.cache_status == null or now_ms - h.cache_at >= 1000) { // the full copies at 1 Hz at most
-                h.st.cache_status = snap.PromptCache(s);
-                h.st.disk_status = snap.Disk(s);
-                h.cache_at = now_ms;
-            } else {
-                h.st.cache_status.?.states = s.entries.items.len; // /metrics reads these every round, as before
-                h.st.cache_status.?.bytes = s.held + s.spare();
-            }
-        } else {
-            h.st.cache_status = null;
-            h.st.disk_status = null;
-        }
-        for (h.admitted.items) |job| if (job.started) {
-            h.st.live_tokens.append(h.gpa, @intCast(job.stream.context.items.len)) catch {};
-            h.st.live_generated += @intCast(job.stream.emitted().len);
-        };
+        updateLiveLocked(h);
     }
     publish(h);
+}
+
+fn updateLiveLocked(h: *LaneHost) void {
+    h.st.live_tokens.clearRetainingCapacity();
+    h.st.live_generated = 0;
+    const now_ms = @import("rows_io.zig").wallMs();
+    if (h.cache) |s| {
+        if (h.st.cache_status == null or now_ms - h.cache_at >= 1000) { // the full copies at 1 Hz at most
+            h.st.cache_status = snap.PromptCache(s);
+            h.st.disk_status = snap.Disk(s);
+            h.cache_at = now_ms;
+        } else {
+            h.st.cache_status.?.states = s.entries.items.len; // /metrics reads these every round, as before
+            h.st.cache_status.?.bytes = s.held + s.spare();
+        }
+    } else {
+        h.st.cache_status = null;
+        h.st.disk_status = null;
+    }
+    for (h.admitted.items) |job| if (job.started) {
+        h.st.live_tokens.append(h.gpa, @intCast(job.stream.context.items.len)) catch {};
+        h.st.live_generated += @intCast(job.stream.emitted().len);
+    };
 }

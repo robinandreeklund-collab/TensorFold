@@ -26,24 +26,33 @@ pub fn run(h: *LaneHost) void {
 
 /// The engine thread's loop; `memory` adds the folded-memory ops (a poll between rounds, idle answers, idle wake).
 fn loop(comptime memory: bool, h: *LaneHost) void {
+    var live_synced = false;
     while (true) {
         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
         var activity = @import("lane_activity.zig").Activity.enter(h.activity);
         defer activity.end();
+        const before_admitted = h.admitted.items.len;
         ends.takeCancels(h);
         pressure.step(h);
         rows_host.answer(h);
         scoring.answer(h);
         learn.refuse(h);
         if (memory) memory_host.answerOneInFlight(h);
-        while (h.admitOne()) {}
+        @import("lane_host_fill_opt.zig").coalesceArrivals(h);
+        var admitted_any = false;
+        while (h.admitOne()) admitted_any = true;
+        const had_filling = h.filling.items.len > 0;
         fill.run(h);
         h.core.sweep() catch |err| {
+            live_synced = false;
             ends.failRound(h, err);
             continue;
         };
-        ends.deliverPending(h);
-        status.noteLive(h);
+        if (admitted_any or had_filling or h.admitted.items.len != before_admitted or !live_synced) {
+            ends.deliverPending(h);
+            status.noteLive(h);
+        }
+        live_synced = false;
         h.lock();
         if (h.closing.load(.acquire)) {
             const left = h.queued.items.len + h.admitted.items.len;
@@ -94,7 +103,9 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
             if (owed) h.share.rounded(ns);
             if (h.srpt.on) @import("lane_host_srpt.zig").round(&h.srpt, ns, h.core.live.items, before);
         }
+        const prev_seq = h.st.seq.load(.monotonic);
         ends.deliverPending(h);
+        live_synced = h.runtime_opt and h.core.activeCount() > 0 and h.st.seq.load(.monotonic) != prev_seq;
         lone.reclaim(h);
     }
 }

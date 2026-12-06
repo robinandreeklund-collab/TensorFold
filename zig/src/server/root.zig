@@ -99,6 +99,7 @@ test {
     _ = @import("metrics.zig");
     _ = @import("load_metrics.zig");
     _ = @import("http_conn.zig");
+    _ = @import("reply_scan_opt_test.zig");
     _ = @import("auth.zig");
     _ = @import("cli.zig");
     _ = @import("cli_test.zig");

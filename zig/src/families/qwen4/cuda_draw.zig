@@ -1,9 +1,11 @@
 //! Keyed CUDA draws and raw BF16 argmax reuse the maintained images; readback contains token IDs only.
 const std = @import("std");
+pub const max_rows: usize = 512;
 pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
     const Tensor = @import("arena.zig").Arena(B).Tensor;
     return struct {
         const Self = @This();
+        pub const Rule = C.sample.Rule;
         backend: *B,
         vocab: usize,
         rows: usize,
@@ -16,9 +18,12 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         buffers: usize = 0,
         draws: C.sample.Draws = undefined,
         greedy: C.Function = undefined,
+        greedy_part: ?C.Function = null,
+        greedy_join: ?C.Function = null,
+        sms: usize = 64,
         mask: C.Function = undefined,
         pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
-            if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
+            if (vocab == 0 or rows == 0 or rows > max_rows or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
             const metadata = try std.math.mul(usize, rows, @sizeOf(C.sample.Rule) + 4 + 4 * ((vocab + 31) / 32));
             return std.math.add(usize, metadata, try std.math.mul(usize, try std.math.add(usize, rows, streams), 4));
         }
@@ -35,7 +40,20 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
             out.mask = try out.sample.function("tf_grammar_mask");
             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
+            out.greedy_part = out.argmax.function("tf_argmax_rows_i32_part_kernel") catch null;
+            out.greedy_join = out.argmax.function("tf_argmax_rows_i32_join_kernel") catch null;
             if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
+            if (out.greedy_part) |gp| {
+                if (try gp.attribute(.max_threads_per_block) < 256) out.greedy_part = null;
+            }
+            if (out.greedy_join) |gj| {
+                if (try gj.attribute(.max_threads_per_block) < 32) out.greedy_join = null;
+            }
+            var dev: C.abi.Device = 0;
+            var sm_count: c_int = 0;
+            if (b.driver.api.cuCtxGetDevice(&dev) == 0 and b.driver.api.cuDeviceGetAttribute(&sm_count, .multiprocessor_count, dev) == 0 and sm_count > 0) {
+                out.sms = @intCast(sm_count);
+            }
             out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
             out.buffers = 1;
             out.output = try b.allocate((rows + streams) * 4);
@@ -53,13 +71,16 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             try d.backend.drain();
             d.deinitDrained();
         }
+        pub fn ruleFor(sampling: ?L.Sampling) ?C.sample.Rule {
+            return C.sample.ruleFor(sampling);
+        }
         pub fn draw(d: *Self, logits: Tensor, offset: usize, positions: []const u64, sampling: ?L.Sampling, bits: []const u32) !void {
             const n = positions.len;
-            if (n == 0 or n > d.rows or logits.rows != n or logits.width != d.vocab or logits.kind != .bf16 or offset % 4 != 0 or offset > d.output.len or n * 4 > d.output.len - offset) return error.Qwen4DrawShape;
+            if (n == 0 or n > d.rows or n > max_rows or logits.rows != n or logits.width != d.vocab or logits.kind != .bf16 or offset % 4 != 0 or offset > d.output.len or n * 4 > d.output.len - offset) return error.Qwen4DrawShape;
             if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
             if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
             try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
-            var pos: [128]i32 = undefined;
+            var pos: [max_rows]i32 = undefined;
             for (positions, 0..) |p, i| {
                 if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                 pos[i] = @intCast(p - 1);
@@ -78,21 +99,62 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                 try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
             }
             if (C.sample.ruleFor(sampling)) |rule| {
-                const rules: [128]C.sample.Rule = @splat(rule);
+                const rules: [max_rows]C.sample.Rule = @splat(rule);
                 try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
                 const off = d.rows * @sizeOf(C.sample.Rule);
                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
                 try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
             } else {
-                var args: C.Args = .{};
-                args.add(ptr);
-                args.add(output);
-                args.add(@as(i64, @intCast(n)));
-                args.add(@as(i64, @intCast(d.vocab)));
-                args.add(@as(i64, @intCast(d.vocab)));
-                args.add(@as(i32, 0));
-                try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+                const target_ctas: usize = if (n == 1) @max(d.sms, 1) else @max(d.sms * 2, 1);
+                const want_parts = (target_ctas + n - 1) / n;
+                const max_work_parts = d.vocab / (256 * 8);
+                const max_meta_parts = d.meta.len / (n * 16);
+                const parts: usize = @min(@min(want_parts, @min(max_work_parts, max_meta_parts)), 256);
+                if (d.greedy_part != null and d.greedy_join != null and d.vocab >= 32768 and parts >= 2) {
+                    var pargs: C.Args = .{};
+                    pargs.add(ptr);
+                    pargs.add(d.meta.ptr);
+                    pargs.add(@as(i64, @intCast(n)));
+                    pargs.add(@as(i64, @intCast(d.vocab)));
+                    pargs.add(@as(i64, @intCast(d.vocab)));
+                    pargs.add(@as(i32, 0));
+                    pargs.add(@as(i32, @intCast(parts)));
+                    try C.launch.launch(d.greedy_part.?, .{ .grid = .{ .x = @intCast(parts), .y = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &pargs);
+                    var jargs: C.Args = .{};
+                    jargs.add(d.meta.ptr);
+                    jargs.add(output);
+                    jargs.add(@as(i64, @intCast(n)));
+                    jargs.add(@as(i32, @intCast(parts)));
+                    try C.launch.launch(d.greedy_join.?, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 32 } }, d.backend.stream, &jargs);
+                } else {
+                    var args: C.Args = .{};
+                    args.add(ptr);
+                    args.add(output);
+                    args.add(@as(i64, @intCast(n)));
+                    args.add(@as(i64, @intCast(d.vocab)));
+                    args.add(@as(i64, @intCast(d.vocab)));
+                    args.add(@as(i32, 0));
+                    try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+                }
             }
+        }
+        /// Batched heterogeneous sampling across multiple unmasked streams in one single `drawRows` kernel launch.
+        pub fn drawRules(d: *Self, logits: Tensor, offset: usize, positions: []const u64, rules: []const C.sample.Rule) !void {
+            const n = positions.len;
+            if (n == 0 or n > d.rows or n > max_rows or rules.len != n or logits.rows != n or logits.width != d.vocab or logits.kind != .bf16 or offset % 4 != 0 or offset > d.output.len or n * 4 > d.output.len - offset) return error.Qwen4DrawShape;
+            if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
+            var pos: [max_rows]i32 = undefined;
+            for (positions, 0..) |p, i| {
+                if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
+                pos[i] = @intCast(p - 1);
+            }
+            try d.backend.enter();
+            const ptr = try logits.buffer.at(logits.offset);
+            const output = try d.output.at(offset);
+            try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules));
+            const off = d.rows * @sizeOf(C.sample.Rule);
+            try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
+            try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
         }
         pub fn read(d: *Self, offset: usize, out: []u32) !void {
             if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;

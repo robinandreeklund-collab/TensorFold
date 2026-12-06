@@ -24,9 +24,18 @@ pub const Slow = struct {
     cancelled: std.atomic.Value(u64) = .init(0),
     /// "@hold" replies stay silent until this is set
     release: std.atomic.Value(bool) = .init(false),
+    arriving_ptr: ?*const std.atomic.Value(i64) = null,
+    arriving_detached_before_close: bool = false,
+    arriving_after_close: bool = false,
 
     fn engine(s: *Slow) api.Engine {
-        return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+        return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .arriving = arriving } };
+    }
+
+    fn arriving(ctx: *anyopaque, p: ?*const std.atomic.Value(i64)) void {
+        const s = self(ctx);
+        if (s.closes > 0) s.arriving_after_close = true;
+        s.arriving_ptr = p;
     }
 
     fn self(ctx: *anyopaque) *Slow {
@@ -100,7 +109,10 @@ pub const Slow = struct {
 
     fn close(ctx: *anyopaque) void {
         const s = self(ctx);
-        if (s.closes == 0) s.halts_at_close = s.halts;
+        if (s.closes == 0) {
+            s.halts_at_close = s.halts;
+            s.arriving_detached_before_close = s.arriving_ptr == null;
+        }
         s.closes += 1;
     }
 };
@@ -317,6 +329,7 @@ test "SIGTERM drains: 503 + Retry-After and /health draining while a reply finis
         try testing.expectEqual(@as(u32, 1), slow.halts);
         try testing.expectEqual(@as(u32, 1), slow.closes);
         try testing.expectEqual(@as(u32, 1), slow.halts_at_close);
+        try testing.expect(slow.arriving_detached_before_close and !slow.arriving_after_close);
         try testing.expectEqualStrings(routes.restarting, slow.reason);
         const sb = streamed.reply.?.body;
         try testing.expectEqual(@as(u16, 200), streamed.reply.?.status);
@@ -389,6 +402,7 @@ test "a stop that lands between a request's count and its drain check: the reque
     try testing.expectEqual(@as(u16, 503), r.status);
     try testing.expect(std.mem.indexOf(u8, r.body, "server_restarting") != null);
     try testing.expectEqual(@as(u32, 0), slow.closes -| 1); // closed once, after
+    try testing.expect(slow.arriving_detached_before_close and !slow.arriving_after_close);
     try testing.expectEqual(@as(u32, 0), slow.active.load(.acquire)); // nothing reached the engine
     try testing.expectEqual(@as(u8, 0), x.code);
 }

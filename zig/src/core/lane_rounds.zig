@@ -199,11 +199,33 @@ fn round(h: *LaneHost, rd: Rounds) bool {
     }
     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     var i: usize = 0;
+    var total_tokens: usize = 0;
+    var decode_tokens: usize = 0;
     while (i < h.admitted.items.len) {
         const job = h.admitted.items[i];
-        if (job.started and h.deliver(job)) continue; // it left the list: the next job slid into slot i
+        if (!job.started) {
+            i += 1;
+            continue;
+        }
+        if (!h.runtime_opt) {
+            if (h.deliver(job)) continue;
+            i += 1;
+            continue;
+        }
+        const d = h.sendDeferred(job);
+        total_tokens += d.total;
+        decode_tokens += d.decode;
+        if (job.stream.finished) {
+            h.remove(job);
+            status.noteDecodedBatch(h, total_tokens, decode_tokens, true);
+            total_tokens = 0;
+            decode_tokens = 0;
+            h.finishStream(job);
+            continue;
+        }
         i += 1;
     }
+    if (h.runtime_opt and total_tokens > 0) status.noteDecodedBatch(h, total_tokens, decode_tokens, true);
     rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
     return did;
 }

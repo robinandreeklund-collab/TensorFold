@@ -26,17 +26,20 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
     for (g.layers, 0..) |layer, i| {
         if (layer.ple) h = try o.ple(i, state, tokens, h);
         const attention = try hyper(o, g, i, .attention, h, true);
+        if (@hasDecl(@TypeOf(o.*), "onAttentionMixed")) try o.onAttentionMixed(i, attention.mixed);
         const branch = switch (layer.kind) {
             .linear_attention => try o.delta(i, state, attention.mixed),
             .indexed_attention => try o.indexed(i, state, attention.mixed),
         };
         h = try o.writeback(h, branch, attention.injection.?);
         const mlp = try hyper(o, g, i, .mlp, h, true);
+        if (@hasDecl(@TypeOf(o.*), "onMlpMixed")) try o.onMlpMixed(i, mlp.mixed);
         const y = switch (layer.feed_forward) {
             .dense => try dense(o, g, i, mlp.mixed),
             .routed => try o.routed(i, mlp.mixed),
         };
         h = try o.writeback(h, y, mlp.injection.?);
+        if (@hasDecl(@TypeOf(o.*), "onLayerEnd")) try o.onLayerEnd(i, h);
         if (@hasDecl(@TypeOf(o.*), "finishLayer")) try o.finishLayer(h);
     }
     const readout = try hyper(o, g, 0, .readout, h, false);

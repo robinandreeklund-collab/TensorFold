@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const depth = @import("depth.zig");
+const ctx = @import("ctx_bucket.zig");
 const accept = @import("accept.zig");
 const be = @import("backend.zig");
 const sm = @import("stream.zig");
@@ -54,12 +55,15 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+    runtime_opt: bool = true, // TF_RUNTIME_OPT=0 disables batched open drafting
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+        const opt_on = if (std.c.getenv("TF_RUNTIME_OPT")) |r| !std.mem.eql(u8, std.mem.trim(u8, std.mem.span(r), " \t\r\n"), "0") else true;
         return .{
             .gpa = gpa,
             .cfg = cfg,
             .backend = backend,
             .clock = clock,
+            .runtime_opt = opt_on,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .rule = .{
                 .gpa = gpa,
@@ -112,6 +116,15 @@ pub const Engine = struct {
     pub const fills = open.fills;
     pub const fillStream = open.fillStream;
     pub const fillStreamCommitted = open.fillStreamCommitted;
+    pub const fillStreamCommittedDeferred = open.fillStreamCommittedDeferred;
+    pub const draftOpened = open.draftOpened;
+    pub const fillStreamsCommitted = open.fillStreamsCommitted;
+    pub const FillResult = open.FillResult;
+
+    /// Whether the backend steps several prompts' chunks in one pass (`fillStreamsCommitted`).
+    pub fn fillsTogether(e: *const Engine) bool {
+        return e.backend.vtable.prefill_steps != null and e.backend.vtable.prefill_step != null;
+    }
     pub const adopt = handover.adopt;
     pub const detach = handover.detach;
     pub const discard = handover.discard;
@@ -200,11 +213,13 @@ pub const Engine = struct {
 
     /// One stream's round: verify pending and drafted tokens together, keep drafts to the first mismatch.
     fn familyRound(e: *Engine, s: *Stream, copied: ?win.Copy) !Result {
+        const captures_before = e.backend.captureCount();
         e.clock.start();
         try e.late.flush(e, Engine.askDrafts);
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
+        const round_ctx = ctx.ofStream(s);
         var plans = [_]Plan{try win.plan(e, s, copied)};
         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
         try win.constrain(e, &plans[0]);
@@ -230,16 +245,20 @@ pub const Engine = struct {
                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
                 try e.draftLate(s, plan.position, o.follow, o.path, null);
             }
-            if (e.cfg.timed and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
+            const was_capture = e.backend.captureCount() != captures_before;
+            if (e.cfg.timed and !was_capture and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
                 const ms = e.clock.elapsedMs(.cost);
                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
+                var observed_who = win.who(s);
+                observed_who.ctx_bucket = round_ctx;
+                try e.rule.observeCost(@intCast(rows - 1), ms, first, observed_who);
                 lone_costs.observe(s, plan.cost_probe_rows, rows, ms);
             }
         }
-        if (e.cfg.copy_guard) try @import("lone_copy.zig").time(e, s, plan.kind, rows, verified);
-        if (e.cfg.timed and s.graft_room != null and s.rounds > 1) {
+        const was_capture = e.backend.captureCount() != captures_before;
+        if (e.cfg.copy_guard and !was_capture) try @import("lone_copy.zig").time(e, s, plan.kind, rows, verified);
+        if (e.cfg.timed and !was_capture and s.graft_room != null and s.rounds > 1) {
             // the stream's round time beyond its window and head levels, for the lane planner
             if (e.cfg.lane_costs.get(@intCast(rows))) |w| {
                 const over = e.clock.elapsedMs(.cost) - w - e.cfg.mtp_step_ms * @as(f64, @floatFromInt(held_levels));
@@ -249,10 +268,10 @@ pub const Engine = struct {
             // the pick that shaped this round, priced from its own measured rounds next time
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
-        if (e.cfg.timed and plan.kind == .head) {
+        if (e.cfg.timed and !was_capture and plan.kind == .head) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
-            try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+            try e.rule.observeOverheadAt(1, round_ctx, rows, ms, s.sampling != null, 0.0);
         }
         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
@@ -539,3 +558,127 @@ pub const Engine = struct {
         e.backend.release(s);
     }
 };
+
+test "engine: capture_count skips cost observation on CUDA graph capture spike rounds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fake = @import("fake.zig");
+    const SpikeWrap = struct {
+        inner: fake.Fake,
+        captures: u64 = 0,
+        spike_next: bool = false,
+        report_capture: bool = true,
+        fn cast(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn backend(w: *@This()) be.Backend {
+            return .{
+                .ptr = w,
+                .vtable = &.{
+                    .prefill = prefill,
+                    .first = first,
+                    .queue = queue,
+                    .read = read,
+                    .verify = verify,
+                    .keep = keep,
+                    .draft = draft,
+                    .release = release,
+                    .capture_count = captureCount,
+                },
+            };
+        }
+        fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
+            const w = cast(ptr);
+            return w.inner.backend().prefill(s);
+        }
+        fn first(ptr: *anyopaque, s: *Stream, pos: u64) anyerror!u64 {
+            const w = cast(ptr);
+            return w.inner.backend().first(s, pos);
+        }
+        fn queue(ptr: *anyopaque, s: *Stream, feed: Feed, pos: u64) anyerror!u64 {
+            const w = cast(ptr);
+            return w.inner.backend().queue(s, feed, pos);
+        }
+        fn read(ptr: *anyopaque, h: u64) anyerror!u32 {
+            const w = cast(ptr);
+            return w.inner.backend().read(h);
+        }
+        fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+            const w = cast(ptr);
+            if (w.spike_next and w.report_capture) w.captures += 1;
+            return w.inner.backend().verify(windows, out);
+        }
+        fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+            const w = cast(ptr);
+            return w.inner.backend().keep(windows, paths);
+        }
+        fn draft(ptr: *anyopaque, reqs: []const be.DraftRequest) anyerror!void {
+            const w = cast(ptr);
+            return w.inner.backend().draft(reqs);
+        }
+        fn release(ptr: *anyopaque, s: *Stream) void {
+            const w = cast(ptr);
+            w.inner.backend().release(s);
+        }
+        fn captureCount(ptr: *anyopaque) u64 {
+            return cast(ptr).captures;
+        }
+    };
+    const SpikeClock = struct {
+        wrap: *SpikeWrap,
+        fn clock(c: *@This()) be.Clock {
+            return .{ .ptr = c, .vtable = &.{ .start = start, .elapsed_ms = elapsed } };
+        }
+        fn start(_: *anyopaque) void {}
+        fn elapsed(ptr: *anyopaque, _: be.Mark) f64 {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            return if (c.wrap.spike_next) 42.0 else 10.5;
+        }
+    };
+    const curve = [_]@import("config.zig").Cost{
+        .{ .width = 1, .ms = 6.0 }, .{ .width = 2, .ms = 6.7 }, .{ .width = 3, .ms = 7.4 }, .{ .width = 4, .ms = 8.0 },
+        .{ .width = 5, .ms = 8.5 }, .{ .width = 6, .ms = 9.0 }, .{ .width = 7, .ms = 9.5 }, .{ .width = 8, .ms = 10.0 },
+    };
+    var cfg = try Config.init(a, .{
+        .exact_width = 8,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 7,
+        .draft_prior = &.{ 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85 },
+        .window_costs = &curve,
+        .hidden_rows = true,
+    }, 8, 7);
+    defer cfg.deinit(a);
+
+    // Control 1: with capture_count reported, a 42 ms capture spike on round 2 does NOT enter greedy_ms.
+    var wrap_clean: SpikeWrap = .{ .inner = .{ .gpa = a, .head_accepts = 7 }, .report_capture = true };
+    defer wrap_clean.inner.deinit();
+    var clk_clean: SpikeClock = .{ .wrap = &wrap_clean };
+    var eng_clean = Engine.init(a, &cfg, wrap_clean.backend(), clk_clean.clock());
+    defer eng_clean.deinit();
+    var s1 = try Stream.init(a, .{ .id = "cap", .prompt = &.{ 1, 2, 3 }, .max_new = 64, .eos = &.{} });
+    defer s1.deinit(a);
+    try eng_clean.addStream(&s1);
+    try eng_clean.step(); // round 1 (initializing -> skipped)
+    wrap_clean.spike_next = true;
+    try eng_clean.step(); // round 2: 42 ms capture spike -> MUST be skipped!
+    wrap_clean.spike_next = false;
+    try t.expect(eng_clean.rule.greedy_ms.get(7) == null);
+    try eng_clean.step(); // round 3: steady 10.5 ms -> recorded cleanly!
+    try t.expectApproxEqAbs(@as(f64, 10.5), eng_clean.rule.greedy_ms.get(7).?, 1e-9);
+
+    // Planted control: without capture_count reporting, the exact same 42 ms spike poisons greedy_ms!
+    var wrap_poison: SpikeWrap = .{ .inner = .{ .gpa = a, .head_accepts = 7 }, .report_capture = false };
+    defer wrap_poison.inner.deinit();
+    var clk_poison: SpikeClock = .{ .wrap = &wrap_poison };
+    var eng_poison = Engine.init(a, &cfg, wrap_poison.backend(), clk_poison.clock());
+    defer eng_poison.deinit();
+    var s2 = try Stream.init(a, .{ .id = "poison", .prompt = &.{ 1, 2, 3 }, .max_new = 64, .eos = &.{} });
+    defer s2.deinit(a);
+    try eng_poison.addStream(&s2);
+    try eng_poison.step();
+    wrap_poison.spike_next = true;
+    try eng_poison.step();
+    try t.expectApproxEqAbs(@as(f64, 42.0), eng_poison.rule.greedy_ms.get(7).?, 1e-9);
+}

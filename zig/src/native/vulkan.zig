@@ -35,6 +35,7 @@ pub fn refused(o: api.Open) ?[]const u8 {
     if (o.drafter != null) return "--drafter loads a DFlash2 drafter; the Vulkan engine drafts with no head: serve without --drafter";
     if (o.speed_up != null) return "--speed-up links two Macs: serve without --speed-up on Vulkan";
     if (o.kv8) return "--kv-cache fp8: the Vulkan engine keeps bf16 caches; serve without it";
+    if (o.kv_int8) return "--kv-cache int8: the Vulkan engine keeps bf16 caches; serve without it";
     if (o.prompt_int8) return "--prompt-precision int8: the Vulkan engine's prompt matmuls take bf16 inputs; serve without it";
     if (o.learn != null) return "--learn keeps learned prompt states for the Mac engines; the Vulkan engine keeps none: serve without --learn";
     if (o.slide) return "--slide learns into the served weights on Metal; the Vulkan engine has no learner: serve without --slide";

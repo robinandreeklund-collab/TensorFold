@@ -45,6 +45,8 @@ pub const Out = struct {
         keepalive: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
         /// A prompt's progress as a translated route's own event (Responses); null: a chunk with no choices.
         progress: ?*const fn (ctx: *anyopaque, p: @import("engine_api").Progress) error{Closed}!void = null,
+        /// True when `event` serializes `payload` immediately without retaining pointers into it.
+        ephemeral: bool = false,
     };
 };
 
@@ -257,7 +259,10 @@ pub const Run = struct {
     warm: bool = true, // the next turn prefills from this reply (one of n choices: choice 0's alone)
 
     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
-        const a = r.a;
+        return r.chunkWith(r.a, delta, finish);
+    }
+
+    fn chunkWith(r: *Run, a: Allocator, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
         const o = try json.newObject(a);
         try o.put(a, "id", .{ .string = r.id });
         try o.put(a, "object", .{ .string = if (r.is_chat) "chat.completion.chunk" else "text_completion" });
@@ -287,6 +292,16 @@ pub const Run = struct {
 
     fn emit(r: *Run, payload: Value) error{Closed}!void {
         return r.out.vt.event(r.out.ctx, payload);
+    }
+
+    /// Emits a streamed delta chunk using stack scratch when the output sink does not retain the JSON tree.
+    fn emitStreamChunk(r: *Run, delta: ?Value) error{Closed}!void {
+        if (!r.srv.runtime_opt or !r.out.vt.ephemeral) return r.emit(r.chunk(delta, null) catch return error.Closed);
+        var buf: [4096]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&buf, r.srv.gpa);
+        var scratch = std.heap.ArenaAllocator.init(bfa.allocator());
+        defer scratch.deinit();
+        return r.emit(r.chunkWith(scratch.allocator(), delta, null) catch return error.Closed);
     }
 
     fn usage(r: *Run, reply: *const chat.Reply) Allocator.Error!Value {
@@ -442,14 +457,14 @@ pub const Run = struct {
             if (!s.tools) {
                 // completions stream text only, with its logprob rows when asked
                 if (!r.is_chat and delta != .string and (delta != .object or delta.object.get("content") == null)) return;
-                return r.emit(r.chunk(delta, null) catch return error.Closed);
+                return r.emitStreamChunk(delta);
             }
             @import("openai_calls.zig").streamed(r, delta) catch return error.Closed;
             const filtered = r.policyDelta(delta) catch return error.Closed;
             const d = filtered orelse return;
             try r.prose();
             r.prose_sent.appendSlice(r.a, if (d == .string) d.string else d.strField("content") orelse "") catch return error.Closed;
-            return r.emit(r.chunk(d, null) catch return error.Closed);
+            return r.emitStreamChunk(d);
         }
     };
 

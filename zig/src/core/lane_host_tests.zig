@@ -43,6 +43,7 @@ test {
     _ = @import("lane_memory_test.zig");
     _ = @import("lane_wait_reason_test.zig");
     _ = @import("wait_reason.zig");
+    _ = @import("runtime_opt_test.zig");
 }
 
 test {

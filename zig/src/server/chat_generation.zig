@@ -85,6 +85,7 @@ pub const Generation = struct {
     deadline_ns: ?i96 = null, // "deadline_s": when the server ends the reply itself
     deadline_hit: bool = false, // it did: the engine was cancelled there; what it gave before its end still lands
     message_starts: []const u32 = &.{}, // exact rendered offsets, independent of stepped prefill
+    scan: @import("reply_scan_opt.zig").State = .{}, // incremental streaming text scanners (B7)
 
     fn eos(g: *const Generation, t: u32) bool {
         return g.grammar.ends(g.ignore_eos, g.ends, t);
@@ -119,6 +120,7 @@ pub const Generation = struct {
         const window = if (inkling.enabled(g.srv)) inkling.stopWindow(g.stops.strings) else g.stops.tail();
         const tail = t[t.len -| window..];
         if (inkling.enabled(g.srv)) return inkling.stopIn(g.a, g.srv.text, t, window, g.stops.strings);
+        if (g.srv.runtime_opt) return @import("reply_scan_opt.zig").stopHitFast(g.srv.gpa, g.srv.text, tail, g.stops.strings);
         const text = try g.srv.text.decode(g.a, tail);
         for (g.stops.strings) |s| if (std.mem.indexOf(u8, text, s) != null) return true;
         return false;
@@ -161,27 +163,30 @@ pub const Generation = struct {
         if (fresh.ended) g.streaming_done = true;
         const live = g.liveRows();
         if (live) |l| try l.add(g.srv, g.a, fresh.tokens);
-        const all = try g.visible.extend(g.a, g.srv.text, reply_text.decodeText, fresh.tokens);
+        const scan_opt = @import("reply_scan_opt.zig");
+        const opt = g.srv.runtime_opt;
+        const all = if (opt) try scan_opt.extend(&g.visible, g.a, g.srv.gpa, g.srv.text, reply_text.decodeText, fresh.tokens) else try g.visible.extend(g.a, g.srv.text, reply_text.decodeText, fresh.tokens);
         if (g.visible.pending()) return; // a character still split across tokens
         if (g.srv.text.vtable.format == .kimi) return @import("chat_kimi.zig").stream(g, sink);
         if (@import("chat_inkling2.zig").enabled(g.srv)) return @import("chat_inkling2.zig").stream(g, sink);
-        const raw_visible = g.stops.visible(all, true);
-        const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
+        const raw_visible = if (opt) g.scan.stopsVisible(g.stops, all) else g.stops.visible(all, true);
+        const text = if (opt) try g.scan.minimaxDsml(g.a, raw_visible, g.tools) else try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
         var answer = text;
         var thought: []const u8 = "";
         if (g.thinking or g.recipient != null) {
             const split = if (g.recipient) |*r| try r.split(g.a, text, .streaming) else blk: {
-                const original_close = try g.visible.closeOf(g.a, reply_text.decodeText, g.srv.text, g.srv.close_id);
-                const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.tools, original_close);
-                break :blk try reply_text.splitThinkingAt(g.a, text, false, g.srv.markers, close);
+                const original_close = if (opt) try g.scan.closeOf(&g.visible, g.srv.gpa, reply_text.decodeText, g.srv.text, g.srv.close_id) else try g.visible.closeOf(g.a, reply_text.decodeText, g.srv.text, g.srv.close_id);
+                const close = if (opt) try g.scan.minimaxClose(g.a, raw_visible, g.tools, original_close) else try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.tools, original_close);
+                break :blk if (opt) try g.scan.splitThinking(g.a, text, g.srv.markers, close) else try reply_text.splitThinkingAt(g.a, text, false, g.srv.markers, close);
             };
-            thought = g.streamed_reasoning.after(reply_text.pyStrip(split.reasoning), true); // the whole reply strips it
-            if (thought.len > 0) try g.streamed_reasoning.set(g.a, reply_text.pyStrip(split.reasoning), thought);
+            const stripped = reply_text.pyStrip(split.reasoning);
+            thought = g.streamed_reasoning.after(stripped, true); // the whole reply strips it
+            if (thought.len > 0) try g.streamed_reasoning.set(g.a, stripped, thought);
             answer = split.answer;
         }
-        answer = try tool_lfm2.dsml(g.a, answer, g.tools, false); // the answer only, so a call the reasoning mentions is not made
-        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
-        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
+        answer = if (opt) try g.scan.lfm2Dsml(g.a, answer, g.tools) else try tool_lfm2.dsml(g.a, answer, g.tools, false); // the answer only, so a call the reasoning mentions is not made
+        const shown = if (g.calls != null) (if (opt) try g.scan.hideInto(g.a, &g.hidden, answer, reply_text.openersOf(g.srv.markers)) else try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers))) else answer;
+        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) (if (opt) g.scan.streamingVisible(shown) else reply_text.streamingVisible(shown)) else shown, g.calls != null);
         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
         const delta = g.streamed.after(vis, !copied);
         if (delta.len > 0) try g.streamed.set(g.a, vis, delta);
@@ -255,21 +260,24 @@ pub const Generation = struct {
             else => @TypeOf(gone),
         };
         const m = g.box;
+        var staging: std.ArrayList(u32) = .empty;
+        defer staging.deinit(g.a);
         while (true) {
             m.mutex.lockUncancelable(m.io);
             var chunk: ?[]u32 = null;
             var ended = false;
             if (g.chunk_index < m.chunks.items.len) {
                 const end = m.chunks.items[g.chunk_index];
-                chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch |e| {
+                staging.clearRetainingCapacity();
+                staging.appendSlice(g.a, m.tokens.items[g.consumed..end]) catch |e| {
                     m.mutex.unlock(m.io);
                     return e;
                 };
                 if (g.lp) |*l| l.rows.appendSlice(g.a, m.rows.items[g.consumed..end]) catch |e| {
-                    g.a.free(chunk.?);
                     m.mutex.unlock(m.io);
                     return e;
                 };
+                chunk = staging.items;
                 g.chunk_index += 1;
                 g.consumed = end;
             } else if (m.finished) {

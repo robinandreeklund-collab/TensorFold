@@ -44,6 +44,7 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
                 return err;
             };
             errdefer self(p).retain(snap);
+            try l.e.awaitReplay();
             try l.e.gpu.begin();
             errdefer l.e.gpu.discard();
             try snap.captureWithLogits(&slot.state, l.key, l.last(lane));

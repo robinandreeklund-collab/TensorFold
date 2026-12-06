@@ -93,6 +93,11 @@ pub fn calling(h: *LaneHost, job: *Job) void {
     job.load.call_ns = clock(h);
 }
 
+/// `job`'s chunk went in a call another job's time pays for (a shared fill): none of the call's time is its own.
+pub fn joined(job: *Job) void {
+    job.load.call_ns = 0;
+}
+
 /// A prompt call returned with its pass still open, as a lone driver's hand-off: its time stays with the pass.
 pub fn returned(h: *LaneHost, job: *Job) void {
     h.lock();

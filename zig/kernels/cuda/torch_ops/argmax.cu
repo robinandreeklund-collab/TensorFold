@@ -93,6 +93,89 @@ extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_i32_kernel(
     if (threadIdx.x == 0) ids[row] = int32_t(column);
 }
 
+// Stage 1 of multi-CTA split-vocab argmax: each block scans a disjoint slice of row `blockIdx.y`
+// and writes its exact TFMaxCandidate partial to `partials[row * parts + part]`.
+extern "C" __global__ __launch_bounds__(256) void tf_argmax_rows_i32_part_kernel(
+        const void* input, TFMaxCandidate* partials, int64_t rows, int64_t vocab,
+        int64_t stride, int32_t dtype, int32_t parts) {
+    const int64_t part = int64_t(blockIdx.x);
+    const int64_t row = int64_t(blockIdx.y);
+    if (row >= rows || part >= parts) return;
+    if (vocab < 1 || stride < vocab || (dtype != 0 && dtype != 1) || parts < 1) {
+        if (threadIdx.x == 0) partials[row * parts + part] = tf_max_empty();
+        return;
+    }
+    TFMaxCandidate candidate = tf_max_empty();
+    const int64_t step = int64_t(blockDim.x);
+    const uint16_t* half = static_cast<const uint16_t*>(input) + row * stride;
+    if (dtype == 0 && vocab % 8 == 0 && (reinterpret_cast<uintptr_t>(half) & 15u) == 0) {
+        const uint4* vectors = reinterpret_cast<const uint4*>(half);
+        const int64_t count = vocab / 8;
+        const int64_t v_begin = (count * part) / parts;
+        const int64_t v_end = (count * (part + 1)) / parts;
+        int64_t v = v_begin + int64_t(threadIdx.x);
+        for (; v + 3 * step < v_end; v += 4 * step) {
+            uint4 q[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) q[u] = vectors[v + u * step];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) candidate = tf_max_bf16x8(candidate, q[u], uint64_t(v + u * step) * 8u);
+        }
+        for (; v < v_end; v += step) candidate = tf_max_bf16x8(candidate, vectors[v], uint64_t(v) * 8u);
+    } else {
+        const int64_t c_begin = (vocab * part) / parts;
+        const int64_t c_end = (vocab * (part + 1)) / parts;
+        for (int64_t column = c_begin + int64_t(threadIdx.x); column < c_end;) {
+            const int64_t at = row * stride + column;
+            const uint32_t bits = dtype == 0 ? uint32_t(static_cast<const uint16_t*>(input)[at]) << 16
+                                             : static_cast<const uint32_t*>(input)[at];
+            candidate = tf_max_pick(candidate, tf_max_bits(bits, uint64_t(column)));
+            if (c_end - column <= step) break;
+            column += step;
+        }
+    }
+    candidate = tf_max_warp(candidate);
+    __shared__ TFMaxCandidate warp_partials[8];
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    if (lane == 0) warp_partials[warp] = candidate;
+    __syncthreads();
+    if (warp == 0) {
+        candidate = lane < int(blockDim.x >> 5) ? warp_partials[lane] : tf_max_empty();
+        candidate = tf_max_warp(candidate);
+        if (lane == 0) partials[row * parts + part] = candidate;
+    }
+}
+
+// Stage 2 of multi-CTA split-vocab argmax: 1 warp per row reduces `parts` partials with exact tie/NaN order.
+extern "C" __global__ __launch_bounds__(256) void tf_argmax_rows_i32_join_kernel(
+        const TFMaxCandidate* partials, int32_t* ids, int64_t rows, int32_t parts) {
+    const int64_t row = int64_t(blockIdx.x);
+    if (row >= rows) return;
+    if (parts < 1) {
+        if (threadIdx.x == 0) ids[row] = -1;
+        return;
+    }
+    const TFMaxCandidate* row_partials = partials + row * parts;
+    TFMaxCandidate candidate = tf_max_empty();
+    for (int32_t p = int32_t(threadIdx.x); p < parts; p += int32_t(blockDim.x)) {
+        candidate = tf_max_pick(candidate, row_partials[p]);
+    }
+    candidate = tf_max_warp(candidate);
+    if (blockDim.x > 32) {
+        __shared__ TFMaxCandidate warp_partials[8];
+        const int lane = int(threadIdx.x) & 31;
+        const int warp = int(threadIdx.x) >> 5;
+        if (lane == 0) warp_partials[warp] = candidate;
+        __syncthreads();
+        if (warp == 0) {
+            candidate = lane < int(blockDim.x >> 5) ? warp_partials[lane] : tf_max_empty();
+            candidate = tf_max_warp(candidate);
+        }
+    }
+    if (threadIdx.x == 0) ids[row] = int32_t(candidate.column);
+}
+
 extern "C" int tf_argmax_rows(const void* input, int64_t* ids, int64_t rows, int64_t vocab,
                                int64_t stride, int32_t dtype, cudaStream_t stream) {
     if (!tf_argmax_dimensions(rows, vocab, stride, dtype)) return int(cudaErrorInvalidValue);

@@ -103,6 +103,9 @@ pub const Server = struct {
     /// The idle-unload manager (--idle-unload); null when off. Its thread parks the engine; a wake reloads it.
     idle_manager: ?*idle_unload.Manager = null,
     preparing: std.atomic.Value(i64) = .init(0),
+    arriving: std.atomic.Value(i64) = .init(0), // in-flight accepted/parsing HTTP requests for burst coalescing (B4)
+    arriving_attached: bool = false, // cleared before closing srv.engine so Server.deinit never touches a freed engine
+    runtime_opt: bool = true, // TF_RUNTIME_OPT=0 restores baseline serving behavior
     speech_inflight: std.atomic.Value(u32) = .init(0),
     arena: std.heap.ArenaAllocator,
     /// Structured output's compiler, opened by the first structured request (Python's grammar.compiler).
@@ -133,7 +136,8 @@ pub const Server = struct {
         if (config.handover) try @import("handover.zig").platform(); // before anything is made: Windows refuses it
         const tool_ids = if (config.tool_id_key) |key| key.take() else try @import("ids.zig").Key.random(io);
         const srv = try gpa.create(Server);
-        srv.* = .{ .tool_ids = tool_ids, .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .phases = config.phase_metrics }, .load = .init(io), .store = .{ .gpa = gpa }, .arena = .init(gpa), .slide = .init(gpa, io, config.slide_graph), .teacher = .init(gpa) };
+        srv.* = .{ .tool_ids = tool_ids, .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .phases = config.phase_metrics }, .load = .init(io), .store = .{ .gpa = gpa }, .arena = .init(gpa), .slide = .init(gpa, io, config.slide_graph), .teacher = .init(gpa), .runtime_opt = @import("http_write_opt.zig").enabled() };
+        srv.attachArriving(engine);
         srv.config.tool_id_key = null; // its key is zeroed: `tool_ids` is the one copy
         errdefer srv.deinit(); // a later step's failure stops the keepalive before the caller closes the engine
         @import("stale_temps.zig").discard(io, config); // a crash's temporaries beside the note and the graph
@@ -211,10 +215,24 @@ pub const Server = struct {
         srv.keepalive = null;
     }
 
+    /// Attaches `srv.arriving` to `engine` for burst arrival coalescing (B4).
+    pub fn attachArriving(srv: *Server, engine: api.Engine) void {
+        engine.attachArriving(&srv.arriving);
+        srv.arriving_attached = true;
+    }
+
+    /// Detaches `srv.arriving` before closing `srv.engine` so teardown never touches a freed engine.
+    pub fn detachArriving(srv: *Server) void {
+        if (!srv.arriving_attached) return;
+        srv.arriving_attached = false;
+        srv.engine.attachArriving(null);
+    }
+
     pub fn deinit(srv: *Server) void {
         srv.inflight.shutdown(); // drain any pending in-flight chat learning before engine/slide tear down
         srv.background_jobs.shutdown(srv); // they stop and end before the engine, store and counts they use go
         srv.handovers.deinit(srv.gpa); // once nothing in flight can check a handover; the rest leaves srv unusable
+        srv.detachArriving();
         srv.load.detach(false); // an engine still attached is still open: it stops writing before anything here frees
         srv.stopKeepalive();
         if (srv.grammars) |g| g.close();
@@ -412,12 +430,24 @@ pub const Server = struct {
             // counted before its thread runs, so a zero count once this loop ends means no connection is left
             if (!srv.admitConnection(c.fd)) continue;
             const slot = admission.peerSlot(&srv.peers, srv.io, &srv.open_connections, srv.config.max_connections, srv.config.peering, c.fd, c.peer) orelse continue;
+            _ = srv.arriving.fetchAdd(1, .acq_rel);
             const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c, loopback_bind, slot }) catch {
+                _ = srv.arriving.fetchSub(1, .acq_rel);
                 admission.release(&srv.peers, srv.io, &srv.open_connections, slot);
                 _ = platform.posix.system.close(c.fd);
                 continue;
             };
             t.detach();
+        }
+    }
+
+    threadlocal var arriving_srv: ?*Server = null;
+
+    /// Releases this connection thread's arriving reservation before engine.submit so solo 1u never waits.
+    pub fn releaseArriving(srv: *Server) void {
+        if (arriving_srv == srv) {
+            arriving_srv = null;
+            _ = srv.arriving.fetchSub(1, .acq_rel);
         }
     }
 
@@ -428,6 +458,8 @@ pub const Server = struct {
     }
 
     fn connection(srv: *Server, accepted: listener_mod.Listener.Accepted, loopback_bind: bool, slot: u16) void {
+        arriving_srv = srv;
+        defer srv.releaseArriving();
         defer admission.release(&srv.peers, srv.io, &srv.open_connections, slot);
         defer _ = platform.posix.system.close(accepted.fd);
         var peer_buf: [64]u8 = undefined;
@@ -447,12 +479,24 @@ pub const Server = struct {
             _ = arena.reset(.{ .retain_with_limit = connection_arena_limit });
             const a = arena.allocator();
             const outcome = conn.readRequest(a, !first) catch break;
+            const was_first = first;
             first = false;
             switch (outcome) {
                 .closed => break,
-                .handled => if (conn.close) break else continue,
+                .handled => {
+                    srv.releaseArriving();
+                    if (conn.close) break else continue;
+                },
                 .ready => {},
             }
+            const is_post = std.mem.eql(u8, conn.method, "POST");
+            if (!is_post) {
+                srv.releaseArriving();
+            } else if (!was_first and arriving_srv == null) {
+                _ = srv.arriving.fetchAdd(1, .acq_rel);
+                arriving_srv = srv;
+            }
+            defer srv.releaseArriving();
             if (!request_guard.allow(&conn, browser, a)) break;
             if (!srv.authenticate(&conn, a)) break;
             if (conn.header("Expect")) |expect| if (std.ascii.eqlIgnoreCase(expect, "100-continue") and std.mem.order(u8, conn.version, "HTTP/1.1") != .lt) conn.sendContinue();

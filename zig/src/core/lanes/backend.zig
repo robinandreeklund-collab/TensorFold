@@ -73,6 +73,7 @@ pub const DraftRequest = struct {
     lanes: ?*const Shape = null, // a tree of drafts to hold, each lane its parent's rank-r head token (depth unused)
     plan: ?*const @import("proposal_head.zig").Plan = null,
     ranks: bool = false, // also keep each chained level's best tokens (alternatives(), for grafts)
+    defer_hold: bool = false, // absorb prompt last row now; initial hold is batched after the prefill burst
     pub fn heldDepth(r: DraftRequest, b: Backend) u32 {
         return if (b.proposals()) r.stream.proposal_depth orelse r.depth else r.depth;
     }
@@ -95,6 +96,10 @@ pub const Backend = struct {
     chunk_invariant: bool = false,
     /// Whether image requests may run a background warm prefill; wrappers preserve the target policy.
     warm_images: bool = true,
+    /// Drafted wrapper can absorb prompt last row at depth 0, then batch initial hold across a prefill burst.
+    defer_initial_draft: bool = false,
+    /// Run `keep` before `draft` in shared rounds so async side-stream state replay overlaps with drafting.
+    keep_before_shared_draft: bool = false,
     ptr: *anyopaque,
     vtable: *const VTable,
 
@@ -107,6 +112,8 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// One prompt-pass chunk of at most `max_rows` rows when capped (0: uncapped); null: the pass runs whole.
         prefill_step: ?*const fn (ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool = null,
+        /// One prompt-pass chunk of several streams in preference order up to `max_rows`; null: one at a time.
+        prefill_steps: ?*const fn (ptr: *anyopaque, ss: []const *Stream, max_rows: u32, rows: []u32, done: []bool, errs: []?anyerror) anyerror!void = null,
         /// Keep a cancelled partial prompt before release, between prefill_step calls; no prompt work may run.
         cancel_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Several prompts in one pass, each as after `prefill`; false or an error leaves none prefilled.
@@ -170,6 +177,8 @@ pub const Backend = struct {
         pieces: ?*const fn (ptr: *anyopaque, list: []const Piece) anyerror!void = null,
         /// Before a round's `finish` / `join` calls (Config.replay_runs): their shared work in one go.
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
+        /// Monotonic count of one-time backend setup or CUDA graph capture/update events (0 if unused).
+        capture_count: ?*const fn (ptr: *anyopaque) u64 = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
@@ -225,6 +234,9 @@ pub const Backend = struct {
     }
     pub fn release(b: Backend, s: *Stream) void {
         b.vtable.release(b.ptr, s);
+    }
+    pub fn captureCount(b: Backend) u64 {
+        return if (b.vtable.capture_count) |f| f(b.ptr) else 0;
     }
 
     /// Start a stream and commit its first token; cancellation or failure releases it.

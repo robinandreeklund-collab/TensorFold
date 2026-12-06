@@ -63,13 +63,37 @@ pub fn dropFailed(h: *LaneHost, job: *Job, err: anyerror) bool {
 
 /// Sends replies and finishes jobs only after the core has reaped terminal streams.
 pub fn deliverPending(h: *LaneHost) void {
+    if (!h.runtime_opt) {
+        var i: usize = 0;
+        while (i < h.admitted.items.len) {
+            const job = h.admitted.items[i];
+            if (h.srpt.on and job.stream.finished) h.srpt.seen(&job.stream);
+            if (h.deliver(job)) continue;
+            i += 1;
+        }
+        return;
+    }
+    const status = @import("lane_host_status.zig");
     var i: usize = 0;
+    var total_tokens: usize = 0;
+    var decode_tokens: usize = 0;
     while (i < h.admitted.items.len) {
         const job = h.admitted.items[i];
         if (h.srpt.on and job.stream.finished) h.srpt.seen(&job.stream);
-        if (h.deliver(job)) continue;
+        const d = h.sendDeferred(job);
+        total_tokens += d.total;
+        decode_tokens += d.decode;
+        if (job.stream.finished) {
+            h.remove(job);
+            status.noteDecodedBatch(h, total_tokens, decode_tokens, true); // removed before terminal event
+            total_tokens = 0;
+            decode_tokens = 0;
+            h.finishStream(job);
+            continue;
+        }
         i += 1;
     }
+    if (total_tokens > 0) status.noteDecodedBatch(h, total_tokens, decode_tokens, true);
 }
 
 /// A failed round takes the live streams (paused among them) and its unrun finals' prompts; the rest keep their places.
