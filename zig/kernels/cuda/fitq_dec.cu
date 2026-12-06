@@ -145,6 +145,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1
 }
 TF_FITQ_NARROW(plain8, T8, 2)
 
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_1(const tf_fitq::Seg seg, int rows) {
+    tf_fitq::narrow_plain8_q16_body<8, 1>(seg, rows);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_2(const tf_fitq::Seg seg, int rows) {
+    tf_fitq::narrow_plain8_q16_body<8, 2>(seg, rows);
+}
+extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_1(const tf_fitq::Seg seg, int rows) {
+    tf_fitq::narrow_plain8_q16_body<16, 1>(seg, rows);
+}
+extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_2(const tf_fitq::Seg seg, int rows) {
+    tf_fitq::narrow_plain8_q16_body<16, 2>(seg, rows);
+}
+
 // Roofline small-row (1..16 rows) dense decode: t3p5_4v MB=3 + zero-spill Stream-K (fitq_sk.cuh).
 TF_FITQ_DEC_U4V(t3p5_4v_mb3, Fq10T3p5U4v, 3)
 

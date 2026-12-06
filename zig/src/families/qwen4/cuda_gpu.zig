@@ -18,6 +18,7 @@ pub fn Gpu(comptime C: type) type {
     const PendingHcUp = struct { w: Model.Matrix, low: Tensor, dst: Tensor };
     const PendingHcMix = struct { w: Model.Matrix, low: Tensor, normed: Tensor, mix_out: Tensor };
     const PendingHcInj = struct { src: Tensor, dst: Tensor };
+    const PendingMoeMix = struct { y_f32_ptr: u64, shared_gate: Tensor, shared_out: Tensor, weights: Tensor, expert_out: Tensor, out: Tensor };
     comptime {
         std.debug.assert(@sizeOf(Bf16Part) == 32 and @sizeOf(Bf16Multi) == 136);
     }
@@ -62,6 +63,7 @@ pub fn Gpu(comptime C: type) type {
         bf16_tc64_16x8_wk4_fn: ?C.Function = null,
         bf16_tc64_w16x8_wk4_fn: ?C.Function = null,
         bf16_tc64_w16x16_wk4_fn: ?C.Function = null,
+        bf16_regtc_w16x8_wk8_fn: ?C.Function = null,
         bf16_tc64_32x32_fn: ?C.Function = null,
         bf16_tc64_32x64_sep_fn: ?C.Function = null,
         bf16_tc64_64x64_sep_fn: ?C.Function = null,
@@ -83,6 +85,7 @@ pub fn Gpu(comptime C: type) type {
         pending_hc_up: ?PendingHcUp = null,
         pending_hc_mix: ?PendingHcMix = null,
         pending_hc_inj: ?PendingHcInj = null,
+        pending_moe_mix: ?PendingMoeMix = null,
         lt_tried: bool = false,
         lt_lib: if (has_cublaslt) ?*C.cublaslt.Library else void = if (has_cublaslt) null else {},
         lt_handle: if (has_cublaslt) C.cublaslt.Handle else void = if (has_cublaslt) null else {},
@@ -127,6 +130,7 @@ pub fn Gpu(comptime C: type) type {
             out.bf16_tc64_16x8_wk4_fn = out.projection.?.module.function("qwen4_bf16_tc64_16x8_wk4") catch null;
             out.bf16_tc64_w16x8_wk4_fn = out.projection.?.module.function("qwen4_bf16_tc64_w16x8_wk4") catch null;
             out.bf16_tc64_w16x16_wk4_fn = out.projection.?.module.function("qwen4_bf16_tc64_w16x16_wk4") catch null;
+            out.bf16_regtc_w16x8_wk8_fn = out.projection.?.module.function("qwen4_bf16_regtc_w16x8_wk8") catch null;
             out.bf16_tc64_32x32_fn = out.projection.?.module.function("qwen4_bf16_tc64_32x32") catch null;
             out.bf16_tc64_32x64_sep_fn = out.projection.?.module.function("qwen4_bf16_tc64_32x64_sep") catch null;
             out.bf16_tc64_64x64_sep_fn = out.projection.?.module.function("qwen4_bf16_tc64_64x64_sep") catch null;
@@ -200,6 +204,7 @@ pub fn Gpu(comptime C: type) type {
         pub fn sharedExpertForward(g: *Self, layer: usize, x: Tensor, acts: Tensor, out: Tensor) !void {
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
+            try g.flushPendingMoeMix();
             if (Tfp6 == void) return error.Qwen4RoutedLayer;
             const packed_experts = if (g.tfp6) |*v| v else return error.Qwen4RoutedLayer;
             try packed_experts.shared(g, layer, x, acts, out);
@@ -207,8 +212,26 @@ pub fn Gpu(comptime C: type) type {
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
-            if (Fitq != void) if (g.fitq) |*v|
+            try g.flushPendingMoeMix();
+            if (Fitq != void) if (g.fitq) |*v| {
+                const can_defer = g.trace == null and g.hc != null and g.hc.?.hasMoeMixWriteback() and
+                    g.c.streams == 4 and (g.c.hidden & 7) == 0 and g.c.hidden <= 2048 and
+                    x.rows > 0 and x.rows <= @import("cuda_hc.zig").max_fast_rows and
+                    v.y_f32 != null and (v.y_f32.?.ptr & 15) == 0;
+                if (can_defer) {
+                    const y_f32_ptr = try v.expertsForwardComputeOnly(g.backend.stream, layer, x, logits, picks, weights);
+                    g.pending_moe_mix = .{
+                        .y_f32_ptr = y_f32_ptr,
+                        .shared_gate = shared_gate,
+                        .shared_out = shared,
+                        .weights = weights,
+                        .expert_out = expert_out,
+                        .out = y,
+                    };
+                    return;
+                }
                 return v.expertsForward(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            };
             if (Tfp6 != void) if (g.tfp6) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
@@ -264,6 +287,7 @@ pub fn Gpu(comptime C: type) type {
             g.pending_hc_up = null;
             g.pending_hc_mix = null;
             g.pending_hc_inj = null;
+            g.pending_moe_mix = null;
         }
         fn view(comptime V: type, t: *const Tensor) !V {
             return .{ .buffer = &t.buffer, .offset = t.offset, .len = try t.bytes() };
@@ -274,6 +298,7 @@ pub fn Gpu(comptime C: type) type {
         pub fn recordTap(g: *Self, src: Tensor, dst: Tensor, taps_n: usize, tap_idx: usize, hc_reduce: ?u32) !void {
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
+            try g.flushPendingMoeMix();
             const rows: u32 = @intCast(src.rows);
             const hidden: u32 = @intCast(g.c.hidden);
             const src_ptr = try src.buffer.at(src.offset);
@@ -871,6 +896,57 @@ pub fn Gpu(comptime C: type) type {
                 const kg64 = k / 64;
 
                 const fixed_sk = if (rows <= 128) g.pickSplitKFixed64(total_n, kg64, part_buf.len) else 1;
+                // 3a00. M = 2..8 narrow-N wide-K (hc.down [256, 8192]): zero-SMEM direct-register TC GEMM (WK=8, SKI=16 -> 256 CTAs!).
+                if (rows >= 2 and rows <= 8 and total_n == 256 and k >= 4096) {
+                    if (g.bf16_regtc_w16x8_wk8_fn) |f_reg| {
+                        const ct16: usize = 16;
+                        const sk_inter: usize = 16;
+                        if (ct16 <= bf16_max_counters and ct16 * sk_inter * 512 <= part_buf.len) {
+                            var a: C.Args = .{};
+                            a.add(x_addr);
+                            a.add(multi);
+                            a.add(out_addr);
+                            a.add(part_buf.ptr);
+                            a.add(cnt_buf.ptr);
+                            a.add(@as(i32, @intCast(rows)));
+                            a.add(@as(i32, @intCast(k)));
+                            a.add(@as(i32, @intCast(ldo)));
+                            a.add(@as(i32, @intCast(sk_inter)));
+                            a.add(act_mode);
+                            try C.launch.launch(f_reg, .{
+                                .grid = .{ .x = @intCast(ct16), .y = 1, .z = @intCast(sk_inter) },
+                                .block = .{ .x = 256, .y = 1, .z = 1 },
+                                .shared = 0,
+                            }, g.backend.stream, &a);
+                            return true;
+                        }
+                    }
+                }
+                // 3a01. M = 2..8 wide-N moderate-K (shared.down [2048, 512]): 128-CTA w16x8_wk4 (sk_inter=1) beats 64-CTA 16x32 by 1.14x-1.17x!
+                if (rows >= 2 and rows <= 8 and total_n >= 2048 and kg64 >= 4 and kg64 % 4 == 0) {
+                    if (g.bf16_tc64_w16x8_wk4_fn) |f_wk| {
+                        const ct16 = (total_n + 15) / 16;
+                        if (ct16 > 0 and ct16 <= 65535) {
+                            var a: C.Args = .{};
+                            a.add(x_addr);
+                            a.add(multi);
+                            a.add(out_addr);
+                            a.add(part_buf.ptr);
+                            a.add(cnt_buf.ptr);
+                            a.add(@as(i32, @intCast(rows)));
+                            a.add(@as(i32, @intCast(k)));
+                            a.add(@as(i32, @intCast(ldo)));
+                            a.add(@as(i32, 1));
+                            a.add(act_mode);
+                            try C.launch.launch(f_wk, .{
+                                .grid = .{ .x = @intCast(ct16), .y = 1, .z = 1 },
+                                .block = .{ .x = 128, .y = 1, .z = 1 },
+                                .shared = 36864,
+                            }, g.backend.stream, &a);
+                            return true;
+                        }
+                    }
+                }
                 // 3a0. M = 9..16 wide-K narrow-N (hc.down [256,8192]): tc64_16x32 SK=16 cuts X L2 traffic 4x vs 16x8_wk4!
                 if (rows >= 9 and rows <= 16 and total_n == 256 and k >= 4096 and fixed_sk == 16) {
                     if (g.bf16_tc64_16x32_fn) |f_16x32| {
@@ -1045,14 +1121,16 @@ pub fn Gpu(comptime C: type) type {
 
                 // 3c. Medium-M (17..128, N > 64, SK >= 4): 0-bit-exact separate-reduce BK=64 TC64!
                 //     Eliminates st.cg/__threadfence/atomicAdd stalls (1.19-1.98x faster on hc.down, 1.11-1.16x on qsa.kvi).
-                if (((fixed_sk >= 8 and rows > 16) or (fixed_sk >= 4 and rows > 32)) and rows <= 128 and total_n > 64 and g.bf16_sk_reduce_fn != null) {
+                //     For hc.down [256, 8192] with fused act_mode=1 at M=17..32 or M=64, SK=32 saturates 124 SMs and beats cuBLASLt + hc_act_vec!
+                const sep_sk: u32 = if (total_n == 256 and k >= 4096 and act_mode == 1 and rows >= 17 and (rows <= 32 or (rows == 64 and g.bf16_sm_count >= 100))) 32 else fixed_sk;
+                if (((sep_sk >= 8 and rows > 16) or (sep_sk >= 4 and rows > 32)) and rows <= 128 and total_n > 64 and g.bf16_sk_reduce_fn != null) {
                     const part_ld: usize = (total_n + 3) & ~@as(usize, 3);
-                    const sep_bytes: usize = @as(usize, fixed_sk) * rows * part_ld * 4;
+                    const sep_bytes: usize = @as(usize, sep_sk) * rows * part_ld * 4;
                     if (sep_bytes <= part_buf.len) {
                         const ct64 = (total_n + 63) / 64;
                         const rt64 = (rows + 63) / 64;
                         const use64 = rows > 64 and g.bf16_tc64_64x64_sep_fn != null and
-                            (rt64 * ct64 * @as(usize, fixed_sk) >= @as(usize, g.bf16_sm_count));
+                            (rt64 * ct64 * @as(usize, sep_sk) >= @as(usize, g.bf16_sm_count));
                         const f_sep = if (use64) g.bf16_tc64_64x64_sep_fn else g.bf16_tc64_32x64_sep_fn;
                         const bm_sep: usize = if (use64) 64 else 32;
                         const smem_sep: u32 = if (use64) 32768 else 24576;
@@ -1068,10 +1146,10 @@ pub fn Gpu(comptime C: type) type {
                                 a.add(part_buf.ptr);
                                 a.add(@as(i32, @intCast(rows)));
                                 a.add(@as(i32, @intCast(k)));
-                                a.add(@as(i32, @intCast(fixed_sk)));
+                                a.add(@as(i32, @intCast(sep_sk)));
                                 a.add(@as(i32, @intCast(group_m)));
                                 try C.launch.launch(fs, .{
-                                    .grid = .{ .x = @intCast(tiles_sep), .y = 1, .z = fixed_sk },
+                                    .grid = .{ .x = @intCast(tiles_sep), .y = 1, .z = sep_sk },
                                     .block = .{ .x = 128, .y = 1, .z = 1 },
                                     .shared = smem_sep,
                                 }, g.backend.stream, &a);
@@ -1083,7 +1161,7 @@ pub fn Gpu(comptime C: type) type {
                                 r.add(out_addr);
                                 r.add(@as(i32, @intCast(rows)));
                                 r.add(@as(i32, @intCast(ldo)));
-                                r.add(@as(i32, @intCast(fixed_sk)));
+                                r.add(@as(i32, @intCast(sep_sk)));
                                 r.add(act_mode);
                                 try C.launch.launch(g.bf16_sk_reduce_fn.?, .{
                                     .grid = .{ .x = @intCast((total_f4 + 31) / 32), .y = 1, .z = 1 },
@@ -1334,14 +1412,24 @@ pub fn Gpu(comptime C: type) type {
             g.pending_hc_inj = null;
             try g.hcActivationDirect(rec.src, rec.dst, g.c.streams, true);
         }
+        fn flushPendingMoeMix(g: *Self) !void {
+            const rec = g.pending_moe_mix orelse return;
+            g.pending_moe_mix = null;
+            if (Fitq != void) if (g.fitq) |*v| {
+                return v.finishDeferredMix(g.backend.stream, rec.y_f32_ptr, rec.shared_gate, rec.shared_out, rec.weights, rec.expert_out, rec.out);
+            };
+            return error.Qwen4RouterShape;
+        }
         fn flushAllPending(g: *Self) !void {
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
             try g.flushPendingHcInj();
+            try g.flushPendingMoeMix();
         }
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             if (x.rows == 0) return;
+            try g.flushPendingMoeMix();
             // Fuse immediate hc.inject [M, 4] = normed @ w_inj^T directly into pending (hc.up + hc.mix) launch!
             // Runs piggybacked on idle tail SMs of hc_up_mix, eliminating all 80 small_n_col launches at ~0 us cost!
             if (g.pending_hc_mix) |mix| {
@@ -1402,6 +1490,7 @@ pub fn Gpu(comptime C: type) type {
             if (x.rows == 0) return;
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
+            try g.flushPendingMoeMix();
             const out_addr = try out.buffer.at(out.offset);
             const mark = scratch.used;
             defer scratch.rewind(mark) catch unreachable;
@@ -1577,7 +1666,10 @@ pub fn Gpu(comptime C: type) type {
             {
                 const proj_x = g.pending_proj_x.?;
                 const proj_w = g.pending_projs[0].w;
-                const use_lt = x.rows >= 17 and proj_w.params.n >= 128 and proj_x.width >= 256 and
+                const use_sep32_hc = proj_w.params.n == 256 and proj_x.width >= 4096 and proj_x.width % 64 == 0 and
+                    g.bf16_tc64_32x64_sep_fn != null and g.bf16_sk_reduce_fn != null and
+                    x.rows >= 17 and (x.rows <= 32 or (x.rows == 64 and g.bf16_sm_count >= 100));
+                const use_lt = !use_sep32_hc and x.rows >= 17 and proj_w.params.n >= 128 and proj_x.width >= 256 and
                     g.canCublasLtSafe(x.rows, @intCast(proj_w.params.n), proj_x.width, @intCast(proj_w.params.n));
                 if (!use_lt and proj_x.width >= 32 and proj_x.width % 32 == 0 and g.canFastBf16(proj_w, proj_x)) {
                     g.pending_proj_n = 0;
@@ -1587,6 +1679,7 @@ pub fn Gpu(comptime C: type) type {
             }
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
+            try g.flushPendingMoeMix();
             // 2. Defer hc_act (S=4, injection=true) so writeback / writebackNormFused fuses it in registers!
             //    Eliminates 80 qwen4_hc_act_vec launches!
             if (injection and streams == 4 and g.canFastHc(x.rows) and x.width == 4) {
@@ -1598,6 +1691,7 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
             try g.flushPendingProjs();
+            try g.flushPendingMoeMix();
             if (g.pending_hc_up) |rec| {
                 if (sameTensor(up, rec.dst)) {
                     g.pending_hc_up = null;
@@ -1641,6 +1735,30 @@ pub fn Gpu(comptime C: type) type {
                     try g.flushPendingHcInj();
                 }
             }
+            if (g.pending_moe_mix) |mm| {
+                if (sameTensor(branch, mm.out) and g.canFastHc(x.rows) and g.hc.?.hasMoeMixWriteback()) {
+                    const sh_addr = try mm.shared_out.buffer.at(mm.shared_out.offset);
+                    const x_addr = try x.buffer.at(x.offset);
+                    const y_addr = try y.buffer.at(y.offset);
+                    if (((sh_addr | x_addr | y_addr) & 15) == 0) {
+                        g.pending_moe_mix = null;
+                        return g.hc.?.moeMixWritebackVec(
+                            g.backend.stream,
+                            x.rows,
+                            g.rounding == .hf,
+                            apply_inj,
+                            mm.y_f32_ptr,
+                            try view(Hc.View, &mm.weights),
+                            try view(Hc.View, &mm.shared_out),
+                            try view(Hc.View, &mm.shared_gate),
+                            try view(Hc.View, &x),
+                            try view(Hc.View, &gate),
+                            try view(Hc.View, &y),
+                        );
+                    }
+                }
+                try g.flushPendingMoeMix();
+            }
             if (g.canFastHc(x.rows)) {
                 return g.hc.?.hcWritebackVecFlags(g.backend.stream, x.rows, g.rounding == .hf, apply_inj, try view(Hc.View, &x), try view(Hc.View, &branch), try view(Hc.View, &gate), try view(Hc.View, &y));
             }
@@ -1661,6 +1779,34 @@ pub fn Gpu(comptime C: type) type {
                     try g.flushPendingHcInj();
                 }
             }
+            if (g.pending_moe_mix) |mm| {
+                if (sameTensor(branch, mm.out) and g.canFastHc(h_in.rows) and g.hc.?.hasMoeMixWriteback()) {
+                    const sh_addr = try mm.shared_out.buffer.at(mm.shared_out.offset);
+                    const hi_addr = try h_in.buffer.at(h_in.offset);
+                    const ho_addr = try h_out.buffer.at(h_out.offset);
+                    const no_addr = try norm_out.buffer.at(norm_out.offset);
+                    if (((sh_addr | hi_addr | ho_addr | no_addr | n.buffer.ptr) & 15) == 0) {
+                        g.pending_moe_mix = null;
+                        return g.hc.?.moeMixWritebackNormFused(
+                            g.backend.stream,
+                            h_in.rows,
+                            eps,
+                            g.rounding == .hf,
+                            apply_inj,
+                            mm.y_f32_ptr,
+                            try view(Hc.View, &mm.weights),
+                            try view(Hc.View, &mm.shared_out),
+                            try view(Hc.View, &mm.shared_gate),
+                            try view(Hc.View, &h_in),
+                            try view(Hc.View, &gate),
+                            raw(Hc.View, &n.buffer),
+                            try view(Hc.View, &h_out),
+                            try view(Hc.View, &norm_out),
+                        );
+                    }
+                }
+                try g.flushPendingMoeMix();
+            }
             return g.hc.?.hcWritebackNormFusedFlags(
                 g.backend.stream,
                 h_in.rows,
@@ -1678,6 +1824,7 @@ pub fn Gpu(comptime C: type) type {
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
             try g.flushPendingProjs();
             try g.flushPendingHcUp();
+            try g.flushPendingMoeMix();
             if (g.canFastHc(gate.rows)) {
                 return g.hc.?.denseActVec(g.backend.stream, gate.rows, gate.width, try view(Hc.View, &gate), try view(Hc.View, &up), try view(Hc.View, &y));
             }

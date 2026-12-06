@@ -103,7 +103,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                 try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
                 const off = d.rows * @sizeOf(C.sample.Rule);
                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
-                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
+                const scratch_off = d.rows * (@sizeOf(C.sample.Rule) + 4);
+                const scratch: ?u64 = if (d.words * 4 >= C.sample.Draws.row_scratch) try d.meta.at(scratch_off) else null;
+                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, scratch);
             } else {
                 const target_ctas: usize = if (n == 1) @max(d.sms, 1) else @max(d.sms * 2, 1);
                 const want_parts = (target_ctas + n - 1) / n;
@@ -154,7 +156,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules));
             const off = d.rows * @sizeOf(C.sample.Rule);
             try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
-            try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
+            const scratch_off = d.rows * (@sizeOf(C.sample.Rule) + 4);
+            const scratch: ?u64 = if (d.words * 4 >= C.sample.Draws.row_scratch) try d.meta.at(scratch_off) else null;
+            try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, scratch);
         }
         pub fn read(d: *Self, offset: usize, out: []u32) !void {
             if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;

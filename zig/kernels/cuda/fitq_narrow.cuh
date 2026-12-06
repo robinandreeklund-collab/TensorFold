@@ -239,4 +239,110 @@ FQ_DEV void narrow_body(const Seg& seg, int rows) {
     NARROW_PROBE(7);
 }
 
+// 16-row eighth-block plain8 narrow decode (always nks=1: zero global Split-K, zero atomics, 0-bit exact!).
+// Grid: (8 * (n128 / 128), 1, 1), Block: WPC * 32 (256 or 512), SMEM: WPC * 8 * NT * 20 * 4 bytes.
+// Requires s.bo <= 1 && s.osign == nullptr (no output Hadamard rotation).
+template <int WPC, int NT>
+FQ_DEV void narrow_plain8_q16_body(const Seg& s, int rows) {
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int nt = rows > 0 ? rows : s.ntok;
+    const int eb = blockIdx.x;
+    const int blk = eb >> 3;
+    const int j = eb & 7;
+
+    int acc[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0;
+
+    const int8_t* xp[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int slot = 8 * n + g;
+        xp[n] = (slot < nt) ? (s.xq + size_t(s.tok_in ? s.tok_in[slot] : slot) * s.ldx + 16 * t) : (fq_zero_x + 16 * t);
+    }
+    const uint4* wp = reinterpret_cast<const uint4*>(s.w) + size_t(blk) * s.kt * 16 * 32 + j * 2 * 32 + lane;
+
+    auto load_w = [&](int kt, uint32_t (&we)[8]) {
+        const uint4* p = wp + size_t(kt) * 16 * 32;
+        const uint4 v0 = ldg_stream16(p);
+        const uint4 v1 = ldg_stream16(p + 32);
+        we[0] = v0.x; we[1] = v0.y; we[2] = v0.z; we[3] = v0.w;
+        we[4] = v1.x; we[5] = v1.y; we[6] = v1.z; we[7] = v1.w;
+    };
+    auto load_x = [&](int kt, uint4 (&b)[NT]) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const int slot = 8 * n + g;
+            b[n] = (slot < nt) ? ldg_b16(xp[n] + kt * KSPAN) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto comp = [&](const uint32_t (&we)[8], const uint4 (&b)[NT]) {
+#pragma unroll
+        for (int f = 0; f < FF; ++f) {
+            uint32_t a[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = we[REG(0, f, i)];
+#pragma unroll
+            for (int n = 0; n < NT; ++n) mma_u8(acc[n], a, f ? b[n].z : b[n].x, f ? b[n].w : b[n].y);
+        }
+    };
+
+    uint32_t we0[8], we1[8];
+    uint4 b0[NT], b1[NT];
+    int kt = w;
+    if (kt < s.kt) {
+        load_w(kt, we0);
+        load_x(kt, b0);
+#pragma unroll 1
+        while (kt < s.kt) {
+            const int kn1 = kt + WPC;
+            if (kn1 < s.kt) { load_w(kn1, we1); load_x(kn1, b1); }
+            comp(we0, b0);
+            if (kn1 >= s.kt) break;
+            const int kn2 = kn1 + WPC;
+            if (kn2 < s.kt) { load_w(kn2, we0); load_x(kn2, b0); }
+            comp(we1, b1);
+            kt = kn2;
+        }
+    }
+
+    extern __shared__ int q16_sm[];
+    constexpr int STR = 20;
+    constexpr int PL = 8 * NT * STR;
+    int* my_red = q16_sm + w * PL;
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int col = 8 * n + 2 * t + c;
+            if (col >= nt) continue;
+            *reinterpret_cast<int2*>(my_red + col * STR + 2 * g) = make_int2(acc[n][c], acc[n][2 + c]);
+        }
+    __syncthreads();
+
+    for (int n = w; n < nt; n += WPC) {
+        if (lane < 8) {
+            int2 v = make_int2(0, 0);
+#pragma unroll
+            for (int k = 0; k < WPC; ++k) {
+                const int2 p = *reinterpret_cast<const int2*>(q16_sm + k * PL + n * STR + 2 * lane);
+                v.x += p.x;
+                v.y += p.y;
+            }
+            const int r0 = blk * 128 + 16 * lane + 2 * j;
+            if (r0 < s.N) {
+                const int xr = s.tok_in ? s.tok_in[n] : n;
+                const float cx = fmul(s.c, i2f(s.xsum[xr]));
+                const float mg = fmul(s.xamax[xr], s.g);
+                const uint32_t sv = *reinterpret_cast<const uint32_t*>(s.srow + r0);
+                const float z0 = epi_z(v.x, cx, mg, uint16_t(sv));
+                const float z1 = epi_z(v.y, cx, mg, uint16_t(sv >> 16));
+                *reinterpret_cast<uint32_t*>(s.out + size_t(n) * s.ldo + r0) =
+                    uint32_t(f2bf_bits(z0)) | (uint32_t(f2bf_bits(z1)) << 16);
+            }
+        }
+    }
+}
+
 }  // namespace tf_fitq

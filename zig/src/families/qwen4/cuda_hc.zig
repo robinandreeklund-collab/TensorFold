@@ -25,6 +25,8 @@ pub fn Kernels(comptime cuda: type) type {
         dense_bound: bool = false,
         dense_repeat: u32 = 0,
         fast: ?[fast_names.len]cuda.Function = null,
+        moe_mix_wb_norm_fn: ?cuda.Function = null,
+        moe_mix_wb_vec_fn: ?cuda.Function = null,
 
         pub fn load(d: *const cuda.Driver, image: []const u8, geometry: layout.Geometry) !Self {
             try geometry.validate();
@@ -55,10 +57,16 @@ pub fn Kernels(comptime cuda: type) type {
                 if (try fns[i].attribute(.max_threads_per_block) < 256) return error.Qwen4HcThreads;
             }
             k.fast = fns;
+            k.moe_mix_wb_norm_fn = module.function("qwen4_moe_mix_hc_writeback_norm_fused") catch null;
+            k.moe_mix_wb_vec_fn = module.function("qwen4_moe_mix_hc_writeback_vec") catch null;
         }
 
         pub fn hasFast(k: *const Self) bool {
             return k.fast != null;
+        }
+
+        pub fn hasMoeMixWriteback(k: *const Self) bool {
+            return k.moe_mix_wb_norm_fn != null and k.moe_mix_wb_vec_fn != null;
         }
 
         pub fn close(k: *Self, s: cuda.Stream) !void {
@@ -352,6 +360,115 @@ pub fn Kernels(comptime cuda: type) type {
             a.add(@as(u64, @intCast(yr.address)));
             a.add(@as(c_int, @intCast(width)));
             try cuda.launch.launch(fns[5], .{ .grid = .{ .x = @intCast(rows), .y = grid_y }, .block = .{ .x = block_x } }, s, &a);
+        }
+
+        /// Fused MoE FP32 top-8 mix + HC residual writeback + next-boundary RMSNorm (0-bit exact).
+        pub fn moeMixWritebackNormFused(
+            k: *const Self,
+            s: cuda.Stream,
+            rows: usize,
+            eps: f32,
+            round_mid: bool,
+            apply_inj_act: bool,
+            experts_f32_ptr: u64,
+            weights: View,
+            shared: View,
+            shared_gate: View,
+            h_in: View,
+            hc_gate: View,
+            scale: View,
+            h_out: View,
+            norm_out: View,
+        ) !void {
+            if (s.d != k.module.d) return error.Qwen4HcContext;
+            const fn_ = k.moe_mix_wb_norm_fn orelse return error.Qwen4HcFastNotBound;
+            const d = k.geometry.hidden;
+            const streams = k.geometry.streams;
+            if (rows == 0 or rows > max_fast_rows or !std.math.isFinite(eps) or eps <= 0 or (d & 7) != 0 or d > 2048 or streams != 4) return error.Qwen4HcShape;
+            if (experts_f32_ptr == 0 or (experts_f32_ptr & 15) != 0) return error.Qwen4HcAlignment;
+            const wide_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, streams * d), 2);
+            const branch_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, d), 2);
+            const w_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, 8), 2);
+            const sg_bytes = try std.math.mul(usize, rows, 2);
+            const gate_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, streams), 2);
+            const scale_bytes = try std.math.mul(usize, streams * d, 4);
+            const wr = try checkView(s, weights, w_bytes, 2);
+            const shr = try checkView(s, shared, branch_bytes, 16);
+            const sgr = try checkView(s, shared_gate, sg_bytes, 2);
+            const hr = try checkView(s, h_in, wide_bytes, 16);
+            const gr = try checkView(s, hc_gate, gate_bytes, 2);
+            const sr = try checkView(s, scale, scale_bytes, 16);
+            const hor = try checkView(s, h_out, wide_bytes, 16);
+            const nr = try checkView(s, norm_out, wide_bytes, 16);
+            const exact_inplace = hor.address == hr.address and hor.len == hr.len;
+            if ((!exact_inplace and overlaps(hor, hr)) or overlaps(hor, shr) or overlaps(hor, gr) or overlaps(hor, sr)) return error.Qwen4HcAlias;
+            if (overlaps(nr, hr) or overlaps(nr, shr) or overlaps(nr, gr) or overlaps(nr, sr) or overlaps(nr, hor)) return error.Qwen4HcAlias;
+            var a: cuda.Args = .{};
+            a.add(experts_f32_ptr);
+            a.add(@as(u64, @intCast(wr.address)));
+            a.add(@as(u64, @intCast(shr.address)));
+            a.add(@as(u64, @intCast(sgr.address)));
+            a.add(@as(u64, @intCast(hr.address)));
+            a.add(@as(u64, @intCast(gr.address)));
+            a.add(@as(u64, @intCast(sr.address)));
+            a.add(@as(u64, @intCast(hor.address)));
+            a.add(@as(u64, @intCast(nr.address)));
+            a.add(eps);
+            a.add(@as(c_int, @intCast(d)));
+            a.add(@as(c_int, @intCast(streams)));
+            const flags: c_int = @as(c_int, @intFromBool(round_mid)) | (if (apply_inj_act) @as(c_int, 2) else 0);
+            a.add(flags);
+            const grid_y: u32 = if (rows >= 64) 1 else @intCast(streams);
+            try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(rows), .y = grid_y }, .block = .{ .x = 256 } }, s, &a);
+        }
+
+        /// Fused MoE FP32 top-8 mix + HC residual writeback without RMSNorm (0-bit exact).
+        pub fn moeMixWritebackVec(
+            k: *const Self,
+            s: cuda.Stream,
+            rows: usize,
+            round_mid: bool,
+            apply_inj_act: bool,
+            experts_f32_ptr: u64,
+            weights: View,
+            shared: View,
+            shared_gate: View,
+            h_in: View,
+            hc_gate: View,
+            h_out: View,
+        ) !void {
+            if (s.d != k.module.d) return error.Qwen4HcContext;
+            const fn_ = k.moe_mix_wb_vec_fn orelse return error.Qwen4HcFastNotBound;
+            const d = k.geometry.hidden;
+            const streams = k.geometry.streams;
+            if (rows == 0 or rows > max_fast_rows or (d & 7) != 0 or d > 2048) return error.Qwen4HcShape;
+            if (experts_f32_ptr == 0 or (experts_f32_ptr & 15) != 0) return error.Qwen4HcAlignment;
+            const wide_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, streams * d), 2);
+            const branch_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, d), 2);
+            const w_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, 8), 2);
+            const sg_bytes = try std.math.mul(usize, rows, 2);
+            const gate_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, streams), 2);
+            const wr = try checkView(s, weights, w_bytes, 2);
+            const shr = try checkView(s, shared, branch_bytes, 16);
+            const sgr = try checkView(s, shared_gate, sg_bytes, 2);
+            const hr = try checkView(s, h_in, wide_bytes, 16);
+            const gr = try checkView(s, hc_gate, gate_bytes, 2);
+            const hor = try checkView(s, h_out, wide_bytes, 16);
+            const exact_inplace = hor.address == hr.address and hor.len == hr.len;
+            if ((!exact_inplace and overlaps(hor, hr)) or overlaps(hor, shr) or overlaps(hor, gr)) return error.Qwen4HcAlias;
+            var a: cuda.Args = .{};
+            a.add(experts_f32_ptr);
+            a.add(@as(u64, @intCast(wr.address)));
+            a.add(@as(u64, @intCast(shr.address)));
+            a.add(@as(u64, @intCast(sgr.address)));
+            a.add(@as(u64, @intCast(hr.address)));
+            a.add(@as(u64, @intCast(gr.address)));
+            a.add(@as(u64, @intCast(hor.address)));
+            a.add(@as(c_int, @intCast(d)));
+            a.add(@as(c_int, @intCast(streams)));
+            const flags: c_int = @as(c_int, @intFromBool(round_mid)) | (if (apply_inj_act) @as(c_int, 2) else 0);
+            a.add(flags);
+            try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(rows), .y = 1 }, .block = .{ .x = 256 } }, s, &a);
         }
     };
 }

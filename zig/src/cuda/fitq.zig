@@ -452,6 +452,9 @@ pub const Kernels = struct {
     fn narrowVar(k: *const Kernels, s: Stream, code: Code, seg: Seg, rows: u32, v: usize) !void {
         if (rows == 0 or rows > host.decode_rows) return error.FitqShape;
         const t: usize = if (rows > 8) 1 else 0;
+        if (code == .plain8 and v == 0) {
+            if (try k.p5k.tryLaunchNarrowPlain8Q16(s, seg, rows, t)) return;
+        }
         var a: launch.Args = .{};
         a.add(seg);
         a.add(@as(i32, @intCast(rows)));

@@ -714,6 +714,238 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_norm_fused(
     }
 }
 
+// Fused MoE FP32 top-8 mix + HC residual writeback + next-boundary RMSNorm (0-bit exact with q4_mix_f32 + qwen4_hc_writeback_norm_fused).
+// Eliminates the intermediate [rows, D] BF16 branch buffer write/read and 40 kernel launches/round.
+// Requires D % 8 == 0, D <= 2048, S == 4, 16-byte aligned pointers; Grid: (rows, S) or (rows, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_moe_mix_hc_writeback_norm_fused(
+    const float* __restrict__ EXPERTS_F32,
+    const __nv_bfloat16* __restrict__ WEIGHTS,
+    const __nv_bfloat16* __restrict__ SHARED,
+    const __nv_bfloat16* __restrict__ SHARED_GATE,
+    const __nv_bfloat16* __restrict__ H_IN,
+    const __nv_bfloat16* __restrict__ HC_GATE,
+    const float* __restrict__ SCALE,
+    __nv_bfloat16* __restrict__ H_OUT,
+    __nv_bfloat16* __restrict__ NORM_OUT,
+    float eps, int D, int S, int round_mid) {
+    __shared__ float sw[8];
+    __shared__ float sg;
+    __shared__ float red[4][8];
+    const int r = blockIdx.x, t = threadIdx.x;
+    const bool do_round = (round_mid & 1) != 0;
+    const bool do_inj_act = (round_mid & 2) != 0;
+
+    if (t < 8) sw[t] = __bfloat162float(WEIGHTS[static_cast<size_t>(r) * 8 + t]);
+    if (t == 0) sg = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-__bfloat162float(SHARED_GATE[r])))));
+    __syncthreads();
+
+    const int off = t * 8;
+    float b[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (off < D) {
+        float sum0[4] = {0.f, 0.f, 0.f, 0.f}, sum1[4] = {0.f, 0.f, 0.f, 0.f};
+        const bool stream_ld = (gridDim.y == 1u && gridDim.x > 16u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const size_t slot = static_cast<size_t>(r) * 8 + j;
+            const float* base_f = EXPERTS_F32 + slot * D + off;
+            float4 f0, f1;
+            if (stream_ld) {
+                asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(f0.x), "=f"(f0.y), "=f"(f0.z), "=f"(f0.w) : "l"(base_f));
+                asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(f1.x), "=f"(f1.y), "=f"(f1.z), "=f"(f1.w) : "l"(base_f + 4));
+            } else {
+                f0 = *reinterpret_cast<const float4*>(base_f);
+                f1 = *reinterpret_cast<const float4*>(base_f + 4);
+            }
+            const float wj = sw[j];
+            sum0[0] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.x)) * wj));
+            sum0[1] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.y)) * wj));
+            sum0[2] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.z)) * wj));
+            sum0[3] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.w)) * wj));
+            sum1[0] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.x)) * wj));
+            sum1[1] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.y)) * wj));
+            sum1[2] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.z)) * wj));
+            sum1[3] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.w)) * wj));
+        }
+        const uint4 sraw = *reinterpret_cast<const uint4*>(SHARED + static_cast<size_t>(r) * D + off);
+        float sv[8];
+        tf_common::unpack8(sraw, sv);
+        const float sgv = sg;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float o0 = __bfloat162float(__float2bfloat16(sum0[k])) + __bfloat162float(__float2bfloat16(sv[k] * sgv));
+            const float o1 = __bfloat162float(__float2bfloat16(sum1[k])) + __bfloat162float(__float2bfloat16(sv[k + 4] * sgv));
+            b[k] = __bfloat162float(__float2bfloat16_rn(o0));
+            b[k + 4] = __bfloat162float(__float2bfloat16_rn(o1));
+        }
+    }
+
+    if (gridDim.y == 1 && S == 4) {
+        const size_t row_base = static_cast<size_t>(r) * 4 * D;
+        float gs[4];
+        const unsigned short* gptr = reinterpret_cast<const unsigned short*>(HC_GATE + static_cast<size_t>(r) * 4);
+#pragma unroll
+        for (int si = 0; si < 4; ++si) {
+            gs[si] = do_inj_act ? tf_wo_bf(hc_act_elem_s4_fast(gptr[si], 1)) : tf_wo_bf(gptr[si]);
+        }
+        uint4 h_cur = (off < D) ? hc_ld_cs_u4(reinterpret_cast<const uint4*>(H_IN + row_base + off))
+                                : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int si = 0; si < 4; ++si) {
+            const size_t base = row_base + static_cast<size_t>(si) * D;
+            const size_t sbase = static_cast<size_t>(si) * D;
+            uint4 h_nxt;
+            if (si + 1 < 4 && off < D) {
+                h_nxt = hc_ld_cs_u4(reinterpret_cast<const uint4*>(H_IN + row_base + static_cast<size_t>(si + 1) * D + off));
+            }
+            float hnew[8];
+            float4 g0, g1;
+            float ss = 0.0f;
+            if (off < D) {
+                g0 = __ldg(reinterpret_cast<const float4*>(SCALE + sbase + off));
+                g1 = __ldg(reinterpret_cast<const float4*>(SCALE + sbase + off + 4));
+                float h[8];
+                tf_common::unpack8(h_cur, h);
+                const float g = gs[si];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    hnew[k] = do_round ? tf_glue::rbf(__fadd_rn(h[k], tf_glue::rbf(__fmul_rn(b[k], g))))
+                                       : tf_glue::rbf(__fmaf_rn(b[k], g, h[k]));
+                    ss = __fadd_rn(ss, __fmul_rn(hnew[k], hnew[k]));
+                }
+                hc_st_cs_u4(reinterpret_cast<uint4*>(H_OUT + base + off), tf_common::pack8(hnew));
+            }
+            const float total = hc_block_sum_serial_once(ss, red[si]);
+            const float rinv = tf_common::rms_scale(total, D, eps);
+            if (off < D) {
+                float y[8];
+                y[0] = __fmul_rn(__fmul_rn(hnew[0], rinv), g0.x);
+                y[1] = __fmul_rn(__fmul_rn(hnew[1], rinv), g0.y);
+                y[2] = __fmul_rn(__fmul_rn(hnew[2], rinv), g0.z);
+                y[3] = __fmul_rn(__fmul_rn(hnew[3], rinv), g0.w);
+                y[4] = __fmul_rn(__fmul_rn(hnew[4], rinv), g1.x);
+                y[5] = __fmul_rn(__fmul_rn(hnew[5], rinv), g1.y);
+                y[6] = __fmul_rn(__fmul_rn(hnew[6], rinv), g1.z);
+                y[7] = __fmul_rn(__fmul_rn(hnew[7], rinv), g1.w);
+                *reinterpret_cast<uint4*>(NORM_OUT + base + off) = tf_common::pack8(y);
+            }
+            if (si + 1 < 4) h_cur = h_nxt;
+        }
+        return;
+    }
+
+    const int si = blockIdx.y;
+    const unsigned short raw_g = __bfloat16_as_ushort(HC_GATE[static_cast<size_t>(r) * S + si]);
+    const float g = do_inj_act ? tf_wo_bf(hc_act_elem(raw_g, S, 1)) : tf_wo_bf(raw_g);
+    const size_t base = (static_cast<size_t>(r) * S + si) * D;
+    const size_t sbase = static_cast<size_t>(si) * D;
+    float hnew[8];
+    float4 g0, g1;
+    float ss = 0.0f;
+    if (off < D) {
+        const uint4 hraw = hc_ld_cs_u4(reinterpret_cast<const uint4*>(H_IN + base + off));
+        g0 = __ldg(reinterpret_cast<const float4*>(SCALE + sbase + off));
+        g1 = __ldg(reinterpret_cast<const float4*>(SCALE + sbase + off + 4));
+        float h[8];
+        tf_common::unpack8(hraw, h);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            hnew[k] = do_round ? tf_glue::rbf(__fadd_rn(h[k], tf_glue::rbf(__fmul_rn(b[k], g))))
+                               : tf_glue::rbf(__fmaf_rn(b[k], g, h[k]));
+            ss = __fadd_rn(ss, __fmul_rn(hnew[k], hnew[k]));
+        }
+        hc_st_cs_u4(reinterpret_cast<uint4*>(H_OUT + base + off), tf_common::pack8(hnew));
+    }
+    const float total = hc_block_sum_serial_once(ss, red[0]);
+    const float rinv = tf_common::rms_scale(total, D, eps);
+    if (off < D) {
+        float y[8];
+        y[0] = __fmul_rn(__fmul_rn(hnew[0], rinv), g0.x);
+        y[1] = __fmul_rn(__fmul_rn(hnew[1], rinv), g0.y);
+        y[2] = __fmul_rn(__fmul_rn(hnew[2], rinv), g0.z);
+        y[3] = __fmul_rn(__fmul_rn(hnew[3], rinv), g0.w);
+        y[4] = __fmul_rn(__fmul_rn(hnew[4], rinv), g1.x);
+        y[5] = __fmul_rn(__fmul_rn(hnew[5], rinv), g1.y);
+        y[6] = __fmul_rn(__fmul_rn(hnew[6], rinv), g1.z);
+        y[7] = __fmul_rn(__fmul_rn(hnew[7], rinv), g1.w);
+        *reinterpret_cast<uint4*>(NORM_OUT + base + off) = tf_common::pack8(y);
+    }
+}
+
+// Fused MoE FP32 top-8 mix + HC residual writeback (without RMSNorm, e.g. layers followed by PLE).
+// Grid: (rows, 1), Block: 256 (each thread handles 8 cols across all S streams).
+extern "C" __global__ void __launch_bounds__(256) qwen4_moe_mix_hc_writeback_vec(
+    const float* __restrict__ EXPERTS_F32,
+    const __nv_bfloat16* __restrict__ WEIGHTS,
+    const __nv_bfloat16* __restrict__ SHARED,
+    const __nv_bfloat16* __restrict__ SHARED_GATE,
+    const __nv_bfloat16* __restrict__ H_IN,
+    const __nv_bfloat16* __restrict__ HC_GATE,
+    __nv_bfloat16* __restrict__ H_OUT,
+    int D, int S, int round_mid) {
+    __shared__ float sw[8];
+    __shared__ float sg;
+    const int r = blockIdx.x, t = threadIdx.x;
+    const bool do_round = (round_mid & 1) != 0;
+    const bool do_inj_act = (round_mid & 2) != 0;
+
+    if (t < 8) sw[t] = __bfloat162float(WEIGHTS[static_cast<size_t>(r) * 8 + t]);
+    if (t == 0) sg = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-__bfloat162float(SHARED_GATE[r])))));
+    __syncthreads();
+
+    const int off = t * 8;
+    if (off >= D) return;
+    float sum0[4] = {0.f, 0.f, 0.f, 0.f}, sum1[4] = {0.f, 0.f, 0.f, 0.f};
+    const bool stream_ld = (gridDim.x > 16u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const size_t slot = static_cast<size_t>(r) * 8 + j;
+        const float* base_f = EXPERTS_F32 + slot * D + off;
+        float4 f0, f1;
+        if (stream_ld) {
+            asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(f0.x), "=f"(f0.y), "=f"(f0.z), "=f"(f0.w) : "l"(base_f));
+            asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(f1.x), "=f"(f1.y), "=f"(f1.z), "=f"(f1.w) : "l"(base_f + 4));
+        } else {
+            f0 = *reinterpret_cast<const float4*>(base_f);
+            f1 = *reinterpret_cast<const float4*>(base_f + 4);
+        }
+        const float wj = sw[j];
+        sum0[0] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.x)) * wj));
+        sum0[1] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.y)) * wj));
+        sum0[2] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.z)) * wj));
+        sum0[3] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f0.w)) * wj));
+        sum1[0] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.x)) * wj));
+        sum1[1] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.y)) * wj));
+        sum1[2] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.z)) * wj));
+        sum1[3] += __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(f1.w)) * wj));
+    }
+    const uint4 sraw = *reinterpret_cast<const uint4*>(SHARED + static_cast<size_t>(r) * D + off);
+    float sv[8], b[8];
+    tf_common::unpack8(sraw, sv);
+    const float sgv = sg;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float o0 = __bfloat162float(__float2bfloat16(sum0[k])) + __bfloat162float(__float2bfloat16(sv[k] * sgv));
+        const float o1 = __bfloat162float(__float2bfloat16(sum1[k])) + __bfloat162float(__float2bfloat16(sv[k + 4] * sgv));
+        b[k] = __bfloat162float(__float2bfloat16_rn(o0));
+        b[k + 4] = __bfloat162float(__float2bfloat16_rn(o1));
+    }
+    const size_t row_base = static_cast<size_t>(r) * S * D;
+    const unsigned short* gptr = reinterpret_cast<const unsigned short*>(HC_GATE + static_cast<size_t>(r) * S);
+    for (int si = 0; si < S; ++si) {
+        const float g = do_inj_act ? tf_wo_bf(hc_act_elem(gptr[si], S, 1)) : tf_wo_bf(gptr[si]);
+        const size_t base = row_base + static_cast<size_t>(si) * D;
+        const uint4 hraw = hc_ld_cs_u4(reinterpret_cast<const uint4*>(H_IN + base + off));
+        float h[8], hnew[8];
+        tf_common::unpack8(hraw, h);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            hnew[k] = do_round ? tf_glue::rbf(__fadd_rn(h[k], tf_glue::rbf(__fmul_rn(b[k], g))))
+                               : tf_glue::rbf(__fmaf_rn(b[k], g, h[k]));
+        }
+        hc_st_cs_u4(reinterpret_cast<uint4*>(H_OUT + base + off), tf_common::pack8(hnew));
+    }
+}
+
 // Vectorized 128-bit HC activation (8 BF16 elements per thread, fast exact *0.25f for S=4).
 extern "C" __global__ void __launch_bounds__(256) qwen4_hc_act_vec(
     const unsigned short* __restrict__ x,

@@ -379,47 +379,20 @@ pub fn Kernels(comptime cuda: type) type {
                 }
             }
             if (batch_max_rows >= 2 and batch_max_rows <= 8) {
-                if (num_lanes * p.values >= self.sms) {
-                    if (self.fused_lanes_multi) |f_fused_m| {
-                        var a: cuda.Args = .{};
-                        a.add(lanes_dev_ptr);
-                        a.add(@as(u64, @intCast(cw.address)));
-                        a.add(@as(u64, @intCast(a_log.address)));
-                        a.add(@as(u64, @intCast(dt_bias.address)));
-                        a.add(@as(u64, @intCast(norm_w.address)));
-                        a.add(p.eps);
-                        a.add(@as(c_int, @intCast(p.keys)));
-                        a.add(@as(c_int, @intCast(p.values)));
-                        a.add(@as(c_int, @backingInt(p.gate)));
-                        a.add(@as(c_int, p.weight_flags));
-                        try cuda.launch.launch(f_fused_m, .{ .grid = .{ .x = @intCast(p.values), .y = 1, .z = @intCast(num_lanes) }, .block = .{ .x = 256 } }, stream, &a);
-                        return;
-                    }
-                } else {
-                    if (self.fused_lanes_multi_split) |f_split_m| if (self.lanes_ws) |ws| if (self.split_done_ws) |done_ws| {
-                        const split_v: usize = if (num_lanes * p.values * 4 <= self.sms * 2) 4 else 2;
-                        const ys_bytes = alignUp(num_lanes * 8 * p.values * 128 * 2, 256);
-                        const ss_bytes = alignUp(num_lanes * 8 * p.values * 4 * 4, 256);
-                        if (ys_bytes + ss_bytes <= ws.len and num_lanes * p.values * 4 <= done_ws.len) {
-                            var a: cuda.Args = .{};
-                            a.add(lanes_dev_ptr);
-                            a.add(@as(u64, @intCast(cw.address)));
-                            a.add(@as(u64, @intCast(a_log.address)));
-                            a.add(@as(u64, @intCast(dt_bias.address)));
-                            a.add(@as(u64, @intCast(norm_w.address)));
-                            a.add(p.eps);
-                            a.add(ws.ptr);
-                            a.add(ws.ptr + ys_bytes);
-                            a.add(done_ws.ptr);
-                            a.add(@as(c_int, @intCast(split_v)));
-                            a.add(@as(c_int, @intCast(p.keys)));
-                            a.add(@as(c_int, @intCast(p.values)));
-                            a.add(@as(c_int, @backingInt(p.gate)));
-                            a.add(@as(c_int, p.weight_flags));
-                            try cuda.launch.launch(f_split_m, .{ .grid = .{ .x = @intCast(p.values), .y = @intCast(split_v), .z = @intCast(num_lanes) }, .block = .{ .x = 128 } }, stream, &a);
-                            return;
-                        }
-                    };
+                if (self.fused_lanes_multi) |f_fused_m| {
+                    var a: cuda.Args = .{};
+                    a.add(lanes_dev_ptr);
+                    a.add(@as(u64, @intCast(cw.address)));
+                    a.add(@as(u64, @intCast(a_log.address)));
+                    a.add(@as(u64, @intCast(dt_bias.address)));
+                    a.add(@as(u64, @intCast(norm_w.address)));
+                    a.add(p.eps);
+                    a.add(@as(c_int, @intCast(p.keys)));
+                    a.add(@as(c_int, @intCast(p.values)));
+                    a.add(@as(c_int, @backingInt(p.gate)));
+                    a.add(@as(c_int, p.weight_flags));
+                    try cuda.launch.launch(f_fused_m, .{ .grid = .{ .x = @intCast(p.values), .y = 1, .z = @intCast(num_lanes) }, .block = .{ .x = 512 } }, stream, &a);
+                    return;
                 }
             }
             if (batch_max_rows > 1 and p.values == p.keys * 2) {

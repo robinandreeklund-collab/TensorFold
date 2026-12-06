@@ -66,6 +66,8 @@ pub const Kernels = struct {
     pre_4w32_plain8_fn: Function = undefined,
     pre_4w16_t5_fn: Function = undefined,
     pre_4w16_t6_fn: Function = undefined,
+    narrow_p8_q16_w8: [2]?Function = .{ null, null },
+    narrow_p8_q16_w16: [2]?Function = .{ null, null },
     rfk: rf.Kernels = undefined,
 
     pub fn load(d: *const Driver, dec_mod: Module, pre_mod: Module, rot_mod: Module, sms: u32, smem_optin: u32) !Kernels {
@@ -108,6 +110,10 @@ pub const Kernels = struct {
         p.pre_4w32_plain8_fn = try pre_mod.function("tf_fitq_pre_w3_4w32_plain8");
         p.pre_4w16_t5_fn = try pre_mod.function("tf_fitq_pre_w3_4w16_t5");
         p.pre_4w16_t6_fn = try pre_mod.function("tf_fitq_pre_w3_4w16_t6");
+        p.narrow_p8_q16_w8[0] = dec_mod.function("tf_fitq_dec_narrow_plain8_q16_w8_1") catch null;
+        p.narrow_p8_q16_w8[1] = dec_mod.function("tf_fitq_dec_narrow_plain8_q16_w8_2") catch null;
+        p.narrow_p8_q16_w16[0] = dec_mod.function("tf_fitq_dec_narrow_plain8_q16_w16_1") catch null;
+        p.narrow_p8_q16_w16[1] = dec_mod.function("tf_fitq_dec_narrow_plain8_q16_w16_2") catch null;
         p.rfk = try rf.Kernels.load(d, dec_mod, pre_mod, sms, smem_optin);
         return p;
     }
@@ -146,6 +152,24 @@ pub const Kernels = struct {
         var a: launch.Args = .{};
         inline for (.{ seg, in, isign }) |v| a.add(v);
         try launch.launch(p.rot_narrow_plain8_m1_fn, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = narrow_threads }, .shared = rot_narrow_m1_smem }, s, &a);
+        return true;
+    }
+
+    /// 16-row eighth-block narrow_plain8 (nks=1, zero global Split-K, zero atomics, 0-bit exact!).
+    /// Measured 1.25x-1.66x faster on [2048,4096] o_proj and 1.25x-2.14x faster on [2048,2048] / [4096,2048].
+    pub fn tryLaunchNarrowPlain8Q16(p: *const Kernels, s: Stream, seg: Seg, rows: u32, t: usize) !bool {
+        if (rows < 2 or rows > host.decode_rows or t > 1) return false;
+        if (seg.bo > 1 or seg.osign != 0 or seg.n128 < 16 * 128 or seg.kt < 16) return false;
+        const grid: u32 = @intCast(@divExact(seg.n128, 16));
+        const use_w16 = (seg.n128 == 16 * 128 and seg.kt >= 64);
+        const fn_ = (if (use_w16) p.narrow_p8_q16_w16[t] else p.narrow_p8_q16_w8[t]) orelse return false;
+        const wpc: u32 = if (use_w16) 16 else 8;
+        const nt: u32 = @intCast(t + 1);
+        const smem: u32 = wpc * 8 * nt * 20 * 4;
+        var a: launch.Args = .{};
+        a.add(seg);
+        a.add(@as(i32, @intCast(rows)));
+        try launch.launch(fn_, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = wpc * 32 }, .shared = smem }, s, &a);
         return true;
     }
 

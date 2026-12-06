@@ -3077,3 +3077,117 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_broadcast_streams(
     const int col = (int)(idx % hidden);
     dst[idx] = src[row * hidden + col];
 }
+
+// Direct-register zero-SMEM BF16 m16n8k16 GEMM for small-M narrow-N wide-K (e.g. hc.down [256, 8192], M <= 8).
+// Uses K-permuted 16B coalesced uint4 loads directly into registers (2x m16n8k16 per uint4, zero SMEM W staging,
+// zero shuffles), 8-warp intra-CTA Split-K + inter-CTA Split-K to saturate all 124 SMs on CMP 170HX.
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_bf16_regtc_w16x8_wk8(
+    const __nv_bfloat16* __restrict__ x,
+    TfBf16Multi parts,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ part,
+    int* __restrict__ counters,
+    int M, int K, int ldo, int SK_INTER, int act_mode) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    using namespace qmm_frag;
+    constexpr int WK = 8;
+    const int ntile = static_cast<int>(blockIdx.x), slice = static_cast<int>(blockIdx.z);
+    const int n0 = ntile * 16;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int total_sk = SK_INTER * WK;
+    const int my_sk = slice * WK + warp;
+    const int kg32 = K >> 5;
+    const int g0 = (kg32 * my_sk) / total_sk;
+    const int g1 = (kg32 * (my_sk + 1)) / total_sk;
+
+    const bool v_lo = (n0 + g) < parts.total_n;
+    const bool v_hi = (n0 + g + 8) < parts.total_n;
+    const TfResolvedPart rp_lo = v_lo ? tf_resolve_bf16_part(parts, n0 + g) : TfResolvedPart{parts.p[0].w, nullptr, 0, 0, 0, 0};
+    const TfResolvedPart rp_hi = v_hi ? tf_resolve_bf16_part(parts, n0 + g + 8) : TfResolvedPart{parts.p[0].w, nullptr, 0, 0, 0, 0};
+    const uint4* w_lo = reinterpret_cast<const uint4*>(rp_lo.w + static_cast<size_t>(rp_lo.local_col) * K);
+    const uint4* w_hi = reinterpret_cast<const uint4*>(rp_hi.w + static_cast<size_t>(rp_hi.local_col) * K);
+    const bool x_ok = (g < M);
+    const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<size_t>(x_ok ? g : 0) * K);
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    int gk = g0;
+    if (gk < g1) {
+        uint4 w0_lo = v_lo ? tf_ld_cs_u4(w_lo + gk * 4 + t) : make_uint4(0, 0, 0, 0);
+        uint4 w0_hi = v_hi ? tf_ld_cs_u4(w_hi + gk * 4 + t) : make_uint4(0, 0, 0, 0);
+        uint4 x0 = x_ok ? __ldg(x_row + gk * 4 + t) : make_uint4(0, 0, 0, 0);
+#pragma unroll 1
+        for (; gk + 1 < g1; ++gk) {
+            const uint4 w1_lo = v_lo ? tf_ld_cs_u4(w_lo + (gk + 1) * 4 + t) : make_uint4(0, 0, 0, 0);
+            const uint4 w1_hi = v_hi ? tf_ld_cs_u4(w_hi + (gk + 1) * 4 + t) : make_uint4(0, 0, 0, 0);
+            const uint4 x1 = x_ok ? __ldg(x_row + (gk + 1) * 4 + t) : make_uint4(0, 0, 0, 0);
+            uint32_t a0[4] = {w0_lo.x, w0_hi.x, w0_lo.y, w0_hi.y};
+            uint32_t a1[4] = {w0_lo.z, w0_hi.z, w0_lo.w, w0_hi.w};
+            mma(acc, a0, x0.x, x0.y);
+            mma(acc, a1, x0.z, x0.w);
+            w0_lo = w1_lo;
+            w0_hi = w1_hi;
+            x0 = x1;
+        }
+        uint32_t a0[4] = {w0_lo.x, w0_hi.x, w0_lo.y, w0_hi.y};
+        uint32_t a1[4] = {w0_lo.z, w0_hi.z, w0_lo.w, w0_hi.w};
+        mma(acc, a0, x0.x, x0.y);
+        mma(acc, a1, x0.z, x0.w);
+    }
+
+    __shared__ float4 s_red[WK][32];
+    __shared__ int s_is_last;
+    s_red[warp][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (warp != 0) return;
+
+    float4 sum = s_red[0][lane];
+#pragma unroll
+    for (int w = 1; w < WK; ++w) {
+        const float4 v = s_red[w][lane];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+
+    if (SK_INTER > 1) {
+        float4* base_tile = reinterpret_cast<float4*>(part) + static_cast<size_t>(ntile) * SK_INTER * 32;
+        tf_st_cg_f4(base_tile + slice * 32 + lane, sum);
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) {
+            const int prev = atomicAdd(&counters[ntile], 1);
+            const int last = (prev == SK_INTER - 1) ? 1 : 0;
+            if (last) atomicExch(&counters[ntile], 0);
+            s_is_last = last;
+        }
+        __syncwarp();
+        if (!s_is_last) return;
+        sum = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int s = 0; s < SK_INTER; ++s) {
+            const float4 v = tf_ld_cg_f4(base_tile + s * 32 + lane);
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+            sum.w += v.w;
+        }
+    }
+
+    auto store_elem = [&](int lr, int lc, float val) {
+        if (lc < M && n0 + lr < parts.total_n) {
+            const TfResolvedPart rp = (lr < 8) ? rp_lo : rp_hi;
+            __nv_bfloat16* dst = rp.out ? reinterpret_cast<__nv_bfloat16*>(rp.out) : out;
+            const int dst_ldo = rp.out ? rp.ldo : ldo;
+            const int dst_col = (rp.out ? 0 : rp.col_off) + rp.local_col;
+            const unsigned short bits = (act_mode == 1) ? tf_hc_act_s4_from_f32(val)
+                                                        : __bfloat16_as_ushort(__float2bfloat16_rn(val));
+            dst[static_cast<size_t>(lc) * dst_ldo + dst_col] = __ushort_as_bfloat16(bits);
+        }
+    };
+    store_elem(g, 2 * t, sum.x);
+    store_elem(g, 2 * t + 1, sum.y);
+    store_elem(g + 8, 2 * t, sum.z);
+    store_elem(g + 8, 2 * t + 1, sum.w);
+#endif
+}

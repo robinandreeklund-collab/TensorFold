@@ -769,5 +769,73 @@ pub fn Engine(comptime C: type) type {
                 try native.dispatchMix(C, self.mix_fn, stream, experts, w, residual, gate, out, rows, width);
             }
         }
+
+        /// Runs routed MoE GEMMs into `self.y_f32` and returns the FP32 expert buffer pointer so the caller
+        /// can fuse `q4_mix_f32` directly into HC writeback (+ next-boundary RMSNorm).
+        pub fn expertsForwardComputeOnly(
+            self: *Self,
+            stream: C.Stream,
+            layer: usize,
+            x: anytype,
+            logits: anytype,
+            picks: anytype,
+            weights: anytype,
+        ) !u64 {
+            const rows = x.rows;
+            const width = self.hidden;
+            const top = moe.top;
+            if (rows == 0 or rows > self.rows or layer >= self.layers.len) return error.Qwen4RouterShape;
+            const in = try native.bind(x, rows, width, .bf16);
+            const scores = try native.bind(logits, rows, moe.experts, .bf16);
+            const ids = try native.bind(picks, rows, top, .i32);
+            const w = try native.bind(weights, rows, top, .bf16);
+
+            try native.dispatchRoute(C, self.route_fn, stream, scores, ids, w, rows);
+            const lay = self.layers[layer].owned.layer;
+            const t = qwen4MoeTile(lay, rows, top, self.kernels.smem_optin);
+            if (!fmoe.plansItself(lay, rows, top)) {
+                try self.router.route(stream, ids.addr, rows * top, lay.experts + 1, t, self.plan);
+            }
+            const y_f32_ptr = self.y_f32.?.ptr;
+            try self.moe_kernels.run(&self.kernels, stream, lay, &self.work.?, .{
+                .x = in.addr,
+                .ldx = @intCast(width),
+                .rows = @intCast(rows),
+                .topk = top,
+                .picks = ids.addr,
+                .plan = self.plan,
+                .y = y_f32_ptr,
+                .ldy = @intCast(width),
+                .tile = @intCast(t),
+            });
+            return y_f32_ptr;
+        }
+
+        /// Fallback mix when a deferred MoE result cannot be fused into HC writeback.
+        pub fn finishDeferredMix(
+            self: *Self,
+            stream: C.Stream,
+            y_f32_ptr: u64,
+            shared_gate: anytype,
+            shared_out: anytype,
+            weights: anytype,
+            expert_out: anytype,
+            y: anytype,
+        ) !void {
+            const rows = y.rows;
+            const width = self.hidden;
+            const top = moe.top;
+            const w = try native.bind(weights, rows, top, .bf16);
+            const gate = try native.bind(shared_gate, rows, 1, .bf16);
+            const residual = try native.bind(shared_out, rows, width, .bf16);
+            const experts = try native.bind(expert_out, rows, top * width, .bf16);
+            const out = try native.bind(y, rows, width, .bf16);
+            if (self.mix_f32_fn) |mf| {
+                try native.mixF32(C, mf, stream, y_f32_ptr, w, residual, gate, out, rows, width);
+            } else {
+                try self.kernels.f32ToBf16(stream, y_f32_ptr, experts.addr, @intCast(rows * top * width));
+                try native.dispatchMix(C, self.mix_fn, stream, experts, w, residual, gate, out, rows, width);
+            }
+        }
     };
 }
