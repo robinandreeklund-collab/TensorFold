@@ -339,13 +339,11 @@ pub const Engine = struct {
         if (e.ep) |ep| if (ep.failed.load(.acquire)) return error.EpLinkFailed;
     }
 
-    /// Darwin timestamps use mach ticks; other hosts use the monotonic clock.
     fn monotonicNs() u64 {
         var ts: platform.c.timespec = undefined;
         _ = platform.c.clock_gettime(platform.c.CLOCK.MONOTONIC, &ts);
         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
-
     /// Every committed command buffer completed before the host touches shared state; after 120 s it fails by name.
     pub fn sync(e: *Engine) error{GlmGpuTimeout}!void {
         if (e.event.value() >= e.ev) return;
