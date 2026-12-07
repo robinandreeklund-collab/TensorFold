@@ -593,7 +593,6 @@ pub fn readFiles(f: *Prefetch, rd: *Read) anyerror!void {
         rd.disk += o.trailer.payload + o.trailer.meta + @sizeOf(file.Trailer);
     }
 }
-
 test {
     _ = @import("rows_prefetch_borrow_test.zig");
     _ = @import("rows_prefetch_test.zig");
