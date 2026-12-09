@@ -267,6 +267,9 @@ test "serve --config: expand reads the file, passes other commands through and n
     const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     try tmp.dir.writeFile(t.io, .{ .sub_path = "serve.toml", .data = "model = \"org/Model\"\nport = 9000\n", .flags = .{ .permissions = owner_only } });
     const path = try std.fs.path.join(a, &.{ dir, "serve.toml" });
+    // the file's mode follows the umask; set it so the read below does not depend on it (umask 002 made it 0664)
+    if (@import("builtin").os.tag != .windows)
+        try t.expectEqual(@as(c_int, 0), @import("sys").c.fchmodat(std.posix.AT.FDCWD, try a.dupeSentinel(u8, path, 0), 0o644, 0));
     const read = try config.expand(a, &.{ "--config", path, "--dashboard" }, &f.u);
     try t.expectEqual(@as(usize, 3), read.argv.len);
     for ([_][]const u8{ "org/Model", "--port=9000", "--dashboard" }, read.argv) |w, g| try t.expectEqualStrings(w, g);
@@ -319,6 +322,8 @@ test "serve --config: expand reads the file, passes other commands through and n
     for ([_]usize{ config.limit, config.limit + 1, 3 * config.limit }) |size| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "big.toml", .data = filler[0..size], .flags = .{ .permissions = owner_only } });
         const big = try std.fs.path.join(a, &.{ dir, "big.toml" });
+        if (@import("builtin").os.tag != .windows)
+            try t.expectEqual(@as(c_int, 0), @import("sys").c.fchmodat(std.posix.AT.FDCWD, try a.dupeSentinel(u8, big, 0), 0o644, 0));
         if (size == config.limit) {
             try t.expectEqual(@as(usize, 0), (try config.expand(a, &.{ "m", "--config", big }, &f.u)).options);
         } else {

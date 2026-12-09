@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // The small device steps of Flash Next's batched prompt pass (cuda_batch.zig), built without FMA contraction.
 
 #include <cuda_bf16.h>
@@ -7,7 +8,7 @@
 
 // out[i] = the sum of the sk slices' part[s][i] in order, rounded once (qmm.cu's reduce_kernel): bf16 if out_bf16.
 extern "C" __global__ void fn_sum_slices(const float* __restrict__ part, void* __restrict__ out, int out_bf16,
-                                         long long n, int sk) {
+                                         long long n, int sk) { TF_PDL_TOP();
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float acc = part[i];
@@ -31,7 +32,7 @@ static __device__ __forceinline__ void shift_window(__nv_bfloat16* __restrict__ 
 }
 
 extern "C" __global__ void fn_shift_window(__nv_bfloat16* __restrict__ win, const __nv_bfloat16* __restrict__ rows,
-                                           long long stride, int n, int taps, int c) {
+                                           long long stride, int n, int taps, int c) { TF_PDL_TOP();
     shift_window(win, rows, stride, n, taps, c);
 }
 
@@ -123,7 +124,7 @@ static __device__ __forceinline__ void gdn_front(
 extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
-        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) { TF_PDL_TOP();
     gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
@@ -131,7 +132,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
 extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
-        float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
+        float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) { TF_PDL_TOP();
     using namespace fn_gdn;
     float* vl = log + (size_t)log_rows * NK * DK;
     gdn_front<NK, NV, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
@@ -141,7 +142,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
 extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
-        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) { TF_PDL_TOP();
     gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
@@ -215,13 +216,13 @@ static __device__ __forceinline__ void gdn_rows(
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
-        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) { TF_PDL_TOP();
     gdn_rows<16, 48>(qn, kn, v, gb, state, state, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
-        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) { TF_PDL_TOP();
     gdn_rows<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
@@ -289,7 +290,7 @@ static __device__ __forceinline__ void gdn_rows_late(
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
-        int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+        int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) { TF_PDL_TOP();
     gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
 }
 
@@ -309,7 +310,7 @@ struct Jobs {
 };
 }  // namespace fn_roll
 
-extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
+extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) { TF_PDL_TOP();
     const fn_roll::Job& j = t.j[blockIdx.y];
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= j.c) return;
@@ -325,13 +326,13 @@ extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
 // fn_gdn_rows and fn_gdn_rows_to on one rank's 8 key and 24 value heads.
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_h8(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
-        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) { TF_PDL_TOP();
     gdn_rows<8, 24>(qn, kn, v, gb, state, state, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
-        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) { TF_PDL_TOP();
     gdn_rows<8, 24>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
@@ -367,14 +368,14 @@ static __device__ __forceinline__ void gdn_norm(
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
-        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) { TF_PDL_TOP();
     gdn_norm<16, 48>(ys_in, P, norm_w, eps, out, xs);
 }
 
 // fn_gdn_norm on one rank's 24 value heads (z read from its 8,240-wide projection rows).
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
-        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) { TF_PDL_TOP();
     gdn_norm<8, 24>(ys_in, P, norm_w, eps, out, xs);
 }
 
@@ -544,7 +545,7 @@ __device__ __forceinline__ void fn_qsa_select_body(const float* __restrict__ sc,
 extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select(const float* __restrict__ sc,
                                                                  const int* __restrict__ pos0, int* __restrict__ ids,
                                                                  int* __restrict__ nkr, int* __restrict__ spr, int nb,
-                                                                 int idw, int top, int ratio) {
+                                                                 int idw, int top, int ratio) { TF_PDL_TOP();
     fn_qsa_select_body(sc, pos0, ids, nkr, spr, nb, idw, top, ratio);
 }
 
@@ -552,14 +553,14 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select(const float* __
 extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const float* __restrict__ sc,
                                                                        const int* __restrict__ LI, int* __restrict__ ids,
                                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb,
-                                                                       int idw, int top, int ratio) {
+                                                                       int idw, int top, int ratio) { TF_PDL_TOP();
     constexpr int MAX = 32;
     fn_qsa_select_body(sc, LI + LI[4 * MAX + blockIdx.x], ids, nkr, spr, nb, idw, top, ratio);
 }
 
 // Training or a live pocket requests the ordered FP32 expert sum.
 extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float* __restrict__ wts, float* __restrict__ out,
-                                      int d, int slots) {
+                                      int d, int slots) { TF_PDL_TOP();
     const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= d) return;
     float acc = 0.0f;
@@ -570,13 +571,13 @@ extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float* 
 
 // dst [rows, width] (rows dst_pitch apart) = the columns src [rows, width] (src_pitch apart), 16-bit values.
 extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long long src_pitch, uint16_t* __restrict__ dst,
-                                        long long dst_pitch, int width) {
+                                        long long dst_pitch, int width) { TF_PDL_TOP();
     const int col = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (col < width) dst[r * dst_pitch + col] = src[r * src_pitch + col];
 }
 
 // A rank's picks as its experts' ids: first..first+local-1 become 0..local-1, any other id (the shared slot too) local.
-extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int local) {
+extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int local) { TF_PDL_TOP();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int p = picks[i];
@@ -587,3 +588,5 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
 
 // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
 #include "flashnext_gdn_fused.cuh"
+
+extern "C" __device__ int tf_pdl_all = 1;

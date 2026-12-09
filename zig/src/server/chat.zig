@@ -277,6 +277,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     cx.template_fields = f;
     try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+    if (std.c.getenv("TF_REQ_TIMING") != null) std.debug.print("[req] render {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNs(io) - received)) / 1e6});
     if (gone.check()) return error.Cancelled;
     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
     const window: i64 = srv.info.context_window;
@@ -288,6 +289,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         limit = if (input.fill_room) room else @min(limit, room);
     }
     const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    if (std.c.getenv("TF_REQ_TIMING") != null) std.debug.print("[req] syslen {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNs(io) - received)) / 1e6});
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
@@ -310,7 +312,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .shared_prefixes = shared.items,
         .message_starts = rendered.message_starts,
         // a cut before the conversation's own text: fresh sessions resume their whole harness
-        .chunks = try srv.chunks.request(a, rendered.ids, system_len),
+        .chunks = if (srv.chunks.step > 0 and input.prompt == null) try @import("chunk_plan.zig").withRewind(a, try srv.chunks.request(a, rendered.ids, system_len), @intCast(rendered.rewind_len), rendered.ids.len) else try srv.chunks.request(a, rendered.ids, system_len),
         // from the tokens alone, for every request: cached states are keyed by tokens
         .decode_spans = try prompt_mod.replySpans(srv, cx, rendered.ids),
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
@@ -338,6 +340,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     request.salted = salt != 0;
     request.cache_salt = salt;
     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
+    if (std.c.getenv("TF_REQ_TIMING") != null) std.debug.print("[req] request {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNs(io) - received)) / 1e6});
     server_mod.nameStructure(input.format, &request);
     errdefer srv.release(false, request);
     if (reasoning) {
@@ -367,6 +370,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         break :blk received + @as(i96, @intFromFloat(s * std.time.ns_per_s));
     } else null;
     if (input.trace) |trace| trace.prepared(&request, thinking, effort);
+    if (std.c.getenv("TF_REQ_TIMING") != null) std.debug.print("[req] prepared {d:.2} ms prompt={d} history={d} rewind={d} user_end={d} system={d} starts={d}\n", .{@as(f64, @floatFromInt(nowNs(io) - received)) / 1e6, rendered.ids.len, rendered.history_len, rendered.rewind_len, rendered.user_end, system_len, rendered.message_starts.len});
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
 }
 
@@ -406,6 +410,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     if (srv.keepalive) |k| k.begin(); // the GPU is busy: the idle ticker holds its commits
     defer if (srv.keepalive) |k| k.end();
     const bound = if (input.execution_witness and srv.witness != null) try witness_reply.admit(srv, a, &request, stops_opt.strings) else null;
+    srv.releaseArriving(); // solo 1u drops arriving to 0 before submit so the engine starts immediately
+    if (std.c.getenv("TF_REQ_TIMING") != null) std.debug.print("[req] submit {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNs(io) - received)) / 1e6});
     srv.engine.submit(id, &request, .{ .ctx = &box, .event = Mailbox.onEvent }) catch |e| return switch (e) {
         error.Busy => refusals.count(srv, .engine_busy, cx.wait(wait.engine_busy, "the engine is busy; retry shortly", .{})),
         error.Closed => refusals.count(srv, .engine_unavailable, cx.wait(wait.engine_unavailable, "the engine is unavailable; retry after it restarts", .{})),

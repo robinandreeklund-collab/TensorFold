@@ -27,3 +27,4 @@ pub const rope_freq = @import("src/core/rope_freq.zig");
 
 pub const tfq6_format = @import("tfq3_format").tfq6;
 pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;
+pub const fitq = @import("src/core/fitq.zig");

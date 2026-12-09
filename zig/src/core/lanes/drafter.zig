@@ -71,6 +71,8 @@ pub const Drafter = struct {
         tree: ?*const fn (ptr: *anyopaque, s: *Stream, gpa: Allocator) anyerror!?Held = null,
         /// Each held node's chance of landing, its parents' included; false: none to give.
         chances: ?*const fn (ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool = null,
+        /// Monotonic count of one-time drafter setup or CUDA graph capture/update events (0 if unused).
+        capture_count: ?*const fn (ptr: *anyopaque) u64 = null,
     };
 
     pub fn taps(d: Drafter) []const u32 {
@@ -105,5 +107,8 @@ pub const Drafter = struct {
     pub fn chances(d: Drafter, s: *Stream, out: []f64) !bool {
         const f = d.vtable.chances orelse return false;
         return f(d.ptr, s, out);
+    }
+    pub fn captureCount(d: Drafter) u64 {
+        return if (d.vtable.capture_count) |f| f(d.ptr) else 0;
     }
 };

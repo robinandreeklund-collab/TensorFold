@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // Flash Next prompt GDN, one kernel a value head: 4 producer warps front the next batch, 8 chain warps step and norm.
 namespace gdn_fused {
 using namespace fn_gdn;
@@ -238,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
-        float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) {
+        float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) { TF_PDL_TOP();
     // a pass without a mark inside (nearly all) runs the chain without the per-row check
     if (cut0 == 0 && cut1 == 0)
         gdn_fused::run<16, 48, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
@@ -251,7 +252,7 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
-        float* __restrict__ ys_out) {
+        float* __restrict__ ys_out) { TF_PDL_TOP();
     // the marks run with whole heads only: a rank's half set never cuts
     gdn_fused::run<8, 24, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
 }

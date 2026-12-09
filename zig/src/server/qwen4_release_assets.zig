@@ -62,7 +62,9 @@ fn paths(a: Allocator, io: std.Io, model_dir: []const u8, exe: ?[]const u8) !?Pa
     const executable = exe orelse try std.process.executablePathAlloc(io, a);
     defer if (exe == null) a.free(executable);
     const bin = std.fs.path.dirname(executable) orelse return error.MissingReleaseLocation;
-    const root = std.fs.path.dirname(bin) orelse return error.MissingReleaseLocation;
+    // tvillingen: som DLL (tensorfold.dll i Python) är programmet python.exe; TENSORFOLD_ROOT pekar ut installationen
+    const env_root: ?[]const u8 = if (exe == null and @import("builtin").link_libc) if (std.c.getenv("TENSORFOLD_ROOT")) |r| std.mem.span(r) else null else null;
+    const root = env_root orelse (std.fs.path.dirname(bin) orelse return error.MissingReleaseLocation);
     return .{
         .tokenizer_config = try std.fs.path.join(a, &.{ model_dir, "tokenizer_config.json" }),
         .ranks = try std.fs.path.join(a, &.{ model_dir, "tiktoken.model" }),

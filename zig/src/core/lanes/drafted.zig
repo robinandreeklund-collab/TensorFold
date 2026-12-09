@@ -15,6 +15,7 @@ const Lane = struct {
     offered: u32 = 0, // the grown tree's nodes the last verify carried, told to the drafter with its kept rows
     stepped: ?u64 = null, // a prompt pass going a step at a time: the prompt rows the drafter has been given
     warmed_last: bool = false, // true when prefill take() already absorbed prompt_len - 1
+    prompt_absorbed: bool = false, // last prompt row absorbed while deferring initial hold to a burst batch
 };
 
 pub const Drafted = struct {
@@ -33,11 +34,13 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    defer_initial_draft: bool = false,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
     pub fn init(gpa: Allocator, target: be.Backend, drafter: dr.Drafter) !Drafted {
         if (target.vtable.prepare_features) |prep| try prep(target.ptr, drafter.taps());
-        return .{ .gpa = gpa, .target = target, .drafter = drafter };
+        const f = drafter.facts();
+        return .{ .gpa = gpa, .target = target, .drafter = drafter, .defer_initial_draft = f.batched and f.fixed_block and (drafter.vtable.draft_round == null or f.prefill_warm_last_row) };
     }
 
     pub fn deinit(x: *Drafted) void {
@@ -51,10 +54,10 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
+    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release, .capture_count = captureCount };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .defer_initial_draft = x.defer_initial_draft and !planned, .keep_before_shared_draft = x.target.keep_before_shared_draft, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
     }
 
     /// One target shape's vtable; first_masked only where the target has one (null stays null: no false grammar offer).
@@ -317,6 +320,7 @@ pub const Drafted = struct {
                 lane.offered = 0;
                 pending = r.follow[rows.len - 1];
                 lane.rows = true;
+                lane.prompt_absorbed = false;
             } else {
                 const feed = r.first orelse return error.NoFirstToken;
                 tok.* = switch (feed) {
@@ -324,18 +328,24 @@ pub const Drafted = struct {
                     .value => |v| v,
                 };
                 pending = tok.*;
-                const last = r.stream.prompt_len - 1;
-                if (lane.warmed_last) {
+                if (lane.prompt_absorbed) {
+                    lane.prompt_absorbed = false;
+                } else if (lane.warmed_last) {
                     lane.warmed_last = false;
                     lane.rows = true;
                     warmed_first = true;
-                } else if (r.stream.cached <= last) {
-                    const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
-                    try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 });
-                    lane.rows = true;
+                    lane.prompt_absorbed = r.defer_hold;
+                } else {
+                    const last = r.stream.prompt_len - 1;
+                    if (r.stream.cached <= last) { // the pass computed the prompt's last row (not restored whole)
+                        const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
+                        try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 or r.defer_hold });
+                        lane.rows = true;
+                        lane.prompt_absorbed = r.defer_hold;
+                    }
                 }
             }
-            if (r.depth == 0) continue;
+            if (r.depth == 0 or r.defer_hold) continue;
             if (!lane.rows) { // nothing to draft from yet: fillers this round, the drafter from the next
                 lane.filler = r.depth;
                 continue;
@@ -388,6 +398,11 @@ pub const Drafted = struct {
 
     fn release(ptr: *anyopaque, s: *Stream) void {
         self(ptr).dropStream(s);
+    }
+
+    fn captureCount(ptr: *anyopaque) u64 {
+        const x = self(ptr);
+        return x.target.captureCount() + x.drafter.captureCount();
     }
 };
 
@@ -457,4 +472,79 @@ test "draft_round fuses absorb and hold" {
     try std.testing.expectEqual(@as(u32, 1), mock.rounds);
     try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
     try std.testing.expectEqual(@as(u32, 0), mock.holds);
+}
+
+test "Drafted.captureCount aggregates target and drafter graph captures across draft_round" {
+    const gpa = std.testing.allocator;
+    const Mock = struct {
+        target_caps: u64 = 0,
+        drafter_caps: u64 = 0,
+        rows: [4]u32 = .{ 1, 2, 3, 4 },
+        fn cast(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn taps(_: *anyopaque) []const u32 {
+            return &.{0};
+        }
+        fn facts(_: *anyopaque) dr.Facts {
+            return .{ .depth = 2, .step_ms = 0.5, .batched = true, .fixed_block = true, .prefill_warm_last_row = true };
+        }
+        fn open(_: *anyopaque, _: *Stream) anyerror!void {}
+        fn absorb(_: *anyopaque, _: []const dr.Absorb) anyerror!void {}
+        fn hold(_: *anyopaque, _: []const dr.Hold) anyerror!void {}
+        fn draftRound(ptr: *anyopaque, _: []const dr.Absorb, _: []const dr.Hold) anyerror!void {
+            cast(ptr).drafter_caps += 1;
+        }
+        fn held(_: *anyopaque, _: []const *Stream, _: []const []u32) anyerror!void {}
+        fn release(_: *anyopaque, _: *Stream) void {}
+        fn drafterCaps(ptr: *anyopaque) u64 {
+            return cast(ptr).drafter_caps;
+        }
+        fn prefill(_: *anyopaque, _: *Stream) anyerror!void {}
+        fn prefillFeatures(ptr: *anyopaque, s: *Stream, _: []const u32, sink: be.FeatureSink) anyerror!void {
+            const m = cast(ptr);
+            try sink.take(sink.ptr, s, .{ .buffer = @intFromPtr(&m.rows), .rows = 4, .row_bytes = 4, .space = .host, .dtype = .u32 }, 0);
+        }
+        fn features(ptr: *anyopaque, _: *Stream, _: []const u32, _: u64, n: u32) anyerror!be.Features {
+            return .{ .buffer = @intFromPtr(&cast(ptr).rows), .rows = n, .row_bytes = 4, .space = .host, .dtype = .u32 };
+        }
+        fn first(_: *anyopaque, _: *Stream, _: u64) anyerror!u64 {
+            return 0;
+        }
+        fn queue(_: *anyopaque, _: *Stream, _: be.Feed, _: u64) anyerror!u64 {
+            return 0;
+        }
+        fn read(_: *anyopaque, _: u64) anyerror!u32 {
+            return 7;
+        }
+        fn verify(ptr: *anyopaque, _: []const be.Window, _: []be.Verified) anyerror!void {
+            cast(ptr).target_caps += 2;
+        }
+        fn keep(_: *anyopaque, _: []const be.Window, _: []const []const u32) anyerror!void {}
+        fn draftFn(_: *anyopaque, _: []const be.DraftRequest) anyerror!void {}
+        fn targetCaps(ptr: *anyopaque) u64 {
+            return cast(ptr).target_caps;
+        }
+    };
+    var mock: Mock = .{};
+    const target: be.Backend = .{ .ptr = &mock, .vtable = &.{ .prefill = Mock.prefill, .prefill_features = Mock.prefillFeatures, .features = Mock.features, .first = Mock.first, .queue = Mock.queue, .read = Mock.read, .verify = Mock.verify, .keep = Mock.keep, .draft = Mock.draftFn, .release = Mock.release, .capture_count = Mock.targetCaps } };
+    const drafter: dr.Drafter = .{ .ptr = &mock, .vtable = &.{ .taps = Mock.taps, .facts = Mock.facts, .open = Mock.open, .absorb = Mock.absorb, .hold = Mock.hold, .draft_round = Mock.draftRound, .held = Mock.held, .release = Mock.release, .capture_count = Mock.drafterCaps } };
+    var x = try Drafted.init(gpa, target, drafter);
+    defer x.deinit();
+    try std.testing.expect(x.defer_initial_draft);
+    var s = try Stream.init(gpa, .{ .id = "cap", .prompt = &.{ 10, 20, 30, 40 }, .max_new = 4 });
+    defer s.deinit(gpa);
+    try x.backend().prefill(&s);
+    defer x.backend().release(&s);
+    try std.testing.expectEqual(@as(u64, 0), x.backend().captureCount());
+    mock.target_caps += 2;
+    try std.testing.expectEqual(@as(u64, 2), x.backend().captureCount());
+    try x.backend().draft(&.{.{ .stream = &s, .follow = &.{50}, .rows = &.{0}, .start = 4, .position = 5, .depth = 2 }});
+    try std.testing.expectEqual(@as(u64, 3), x.backend().captureCount());
+
+    // Planted control: without drafter capture_count, only target captures are reported.
+    const drafter_no_cap: dr.Drafter = .{ .ptr = &mock, .vtable = &.{ .taps = Mock.taps, .facts = Mock.facts, .open = Mock.open, .absorb = Mock.absorb, .hold = Mock.hold, .draft_round = Mock.draftRound, .held = Mock.held, .release = Mock.release } };
+    var x2 = try Drafted.init(gpa, target, drafter_no_cap);
+    defer x2.deinit();
+    try std.testing.expectEqual(@as(u64, 2), x2.backend().captureCount());
 }

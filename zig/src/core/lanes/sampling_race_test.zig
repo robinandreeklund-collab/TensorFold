@@ -3,6 +3,7 @@ const std = @import("std");
 const sampling = @import("sampling.zig");
 const reference = @import("sampling_reference.zig");
 const t = std.testing;
+const wide = @import("sampling_wide.zig");
 
 extern "c" fn log(x: f64) f64;
 
@@ -91,4 +92,77 @@ test "host sampling: every skipped uniform's Gumbel noise stays under its gap" {
         try t.expect(bound > 0.0 and bound <= 1.0);
         try t.expect(-log(-log(std.math.nextAfter(f64, bound, 0.0))) < gap - 0.4);
     }
+}
+
+const full_vocab = 248320;
+
+/// A full-vocabulary bf16 row of `shape` with its f64 values, and ids `col` or `3 col + 1` (a rising map).
+fn bf16Row(r: std.Random, words: []u16, values: []f64, ids: []u64, map: []u32, shape: usize) void {
+    for (words, values, ids, map, 0..) |*w, *v, *id, *m, i| {
+        const x = r.floatNorm(f64);
+        w.* = switch (shape) {
+            0 => @intCast(@as(u32, @bitCast(@as(f32, @floatCast(x * 2.5 - 4)))) >> 16),
+            1 => 0x3f80 + r.uintLessThan(u16, 8), // eight values, so long id runs tie
+            2 => if (r.boolean()) 0x8000 else 0, // signed zeros only
+            3 => if (i % 5 == 0) 0x4000 + r.uintLessThan(u16, 64) else 0xff80, // grammar mask -inf around allowed
+            else => if (i == full_vocab / 3) 0x7f80 else 0x3f00 + r.uintLessThan(u16, 256), // one +inf
+        };
+        v.* = @as(f32, @bitCast(@as(u32, w.*) << 16));
+        m.* = @intCast(3 * i + 1);
+        id.* = if (shape % 2 == 0) i else m.*;
+    }
+}
+
+test "host sampling: a full-vocabulary bf16 row under top_p alone counts its keys into the full sort's order" {
+    const a = t.allocator;
+    const words = try a.alloc(u16, full_vocab);
+    defer a.free(words);
+    const values = try a.alloc(f64, full_vocab);
+    defer a.free(values);
+    const ids = try a.alloc(u64, full_vocab);
+    defer a.free(ids);
+    const map = try a.alloc(u32, full_vocab);
+    defer a.free(map);
+    var prng: std.Random.DefaultPrng = .init(20261120);
+    const r = prng.random();
+    for (0..5) |shape| {
+        bf16Row(r, words, values, ids, map, shape);
+        const by_map: ?[]const u32 = if (shape % 2 == 0) null else map;
+        const want = try reference.ordered(a, values, ids);
+        defer a.free(want);
+        const got = (try wide.ordered(a, words, by_map)).?;
+        defer a.free(got);
+        for (want, got) |x, y| {
+            try t.expectEqual(@as(u64, @bitCast(x.value)), @as(u64, @bitCast(y.value)));
+            try t.expectEqual(x.id, y.id);
+        }
+        for (0..48) |j| {
+            const ps = [_]f64{ 0.95, 0.9, 0.5 };
+            const s: sampling.Sampling = .{ .seed = r.int(u64), .temperature = if (j % 2 == 0) 0.7 else 1.0, .top_k = if (j % 3 == 0) full_vocab else 0, .top_p = ps[j % 3], .min_p = if (j % 4 < 2) 0 else 0.05 };
+            const position = r.int(u64);
+            try t.expectEqual(try sampling.chooseOrdered(a, want, position, s), (try wide.choose(a, words, by_map, position, s)).?);
+        }
+    }
+}
+
+test "host sampling: the counted order leaves NaN rows, unsorted id maps, rank cuts and uncut draws to choose" {
+    const a = t.allocator;
+    var words: [600]u16 = undefined;
+    for (&words, 0..) |*w, i| w.* = 0x3f80 + @as(u16, @intCast(i % 7));
+    var map: [600]u32 = undefined;
+    for (&map, 0..) |*m, i| m.* = @intCast(i);
+    const s: sampling.Sampling = .{ .seed = 1, .temperature = 1, .top_k = 0, .top_p = 0.9 };
+    try t.expect(try wide.choose(a, &words, &map, 3, s) != null);
+    for ([_]sampling.Sampling{
+        .{ .seed = 1, .temperature = 1, .top_k = 300, .top_p = 0.9 },
+        .{ .seed = 1, .temperature = 1, .top_k = 0, .top_p = 1 },
+        .{ .seed = 1, .temperature = 1, .top_k = 0, .top_p = 0 },
+        .{ .seed = 1, .temperature = 0, .top_k = 0, .top_p = 0.9 },
+    }) |cut| try t.expectEqual(@as(?u64, null), try wide.choose(a, &words, null, 3, cut));
+    try t.expect(try wide.choose(a, &words, null, 3, .{ .seed = 1, .temperature = 1, .top_k = 301, .top_p = 0.9 }) != null);
+    map[9] = map[8]; // a repeated id: choose's sort orders it by value, not by column
+    try t.expectEqual(@as(?u64, null), try wide.choose(a, &words, &map, 3, s));
+    try t.expectError(error.MismatchedSamplingInputs, wide.choose(a, &words, map[1..], 3, s));
+    words[400] = 0x7fc1;
+    try t.expectEqual(@as(?u64, null), try wide.choose(a, &words, null, 3, s));
 }

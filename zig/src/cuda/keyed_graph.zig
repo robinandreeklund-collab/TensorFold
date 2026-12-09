@@ -29,11 +29,12 @@ pub fn slotOf(key: anytype) @TypeOf(key) {
 }
 
 /// Held graphs, each under its slot; `K` has a `moving: u64` field and compares with std.meta.eql.
+/// Uses true LRU eviction when at capacity (`max_graphs`) instead of flushing all cached graphs.
 pub fn Cache(comptime K: type, comptime max_graphs: usize) type {
     return struct {
         const Self = @This();
-        /// A held graph and the whole key it was last recorded for.
-        const Held = struct { key: K, exec: graph.Exec };
+        /// A held graph, the whole key it was last recorded for, and its LRU timestamp.
+        const Held = struct { key: K, exec: graph.Exec, last_used: u64 = 0 };
         map: std.AutoHashMapUnmanaged(K, Held) = .empty,
         /// Slots run once eagerly and are captured the second time (a one-off pass would never pay its capture back).
         seen: std.AutoHashMapUnmanaged(K, void) = .empty,
@@ -41,6 +42,9 @@ pub fn Cache(comptime K: type, comptime max_graphs: usize) type {
         replays: u64 = 0,
         /// Held graphs recorded again with new values and updated in place.
         updates: u64 = 0,
+        /// Single-entry LRU evictions performed when `map.count() >= max_graphs`.
+        evictions: u64 = 0,
+        clock: u64 = 0,
         /// A capture failed: every later pass runs eagerly (logged once).
         off: bool = false,
 
@@ -51,11 +55,49 @@ pub fn Cache(comptime K: type, comptime max_graphs: usize) type {
             c.seen.clearAndFree(gpa);
         }
 
+        pub fn logStats(c: *const Self) void {
+            if (c.captures > 0 or c.replays > 0 or c.updates > 0) {
+                std.log.info("{s} graphs final: {d} captured, {d} updated, {d} replayed, {d} held, {d} evicted", .{
+                    @typeName(K), c.captures, c.updates, c.replays, c.map.count(), c.evictions,
+                });
+            }
+        }
+
+        fn evictLru(c: *Self) void {
+            var victim: ?K = null;
+            var oldest: u64 = std.math.maxInt(u64);
+            var it = c.map.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.last_used < oldest) {
+                    oldest = entry.value_ptr.last_used;
+                    victim = entry.key_ptr.*;
+                }
+            }
+            if (victim) |vk| {
+                if (c.map.fetchRemove(vk)) |kv| {
+                    var gone = kv.value.exec;
+                    gone.deinit();
+                    c.evictions += 1;
+                }
+            }
+        }
+
+        /// Like `run`, but captures on first sight without an eager warmup pass (for fixed-bucket pre-staged passes).
+        pub fn runImmediate(c: *Self, gpa: std.mem.Allocator, stream: Stream, key: K, pass: anytype) !void {
+            return c.runInner(gpa, stream, key, pass, false);
+        }
+
         /// `pass.run()` (launches only: its uploads already queued) as `key`'s graph, captured first when new.
         pub fn run(c: *Self, gpa: std.mem.Allocator, stream: Stream, key: K, pass: anytype) !void {
+            return c.runInner(gpa, stream, key, pass, true);
+        }
+
+        fn runInner(c: *Self, gpa: std.mem.Allocator, stream: Stream, key: K, pass: anytype, comptime warmup_eager: bool) !void {
             if (c.off) return pass.run();
             const slot = slotOf(key);
             if (c.map.getPtr(slot)) |h| {
+                c.clock += 1;
+                h.last_used = c.clock;
                 if (std.meta.eql(h.key, key)) {
                     c.replays += 1;
                     return h.exec.launchOn(stream);
@@ -65,19 +107,27 @@ pub fn Cache(comptime K: type, comptime max_graphs: usize) type {
                 c.updates += 1;
                 return h.exec.launchOn(stream);
             }
-            if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
-            if (!c.seen.contains(slot)) {
-                try c.seen.put(gpa, slot, {});
-                return pass.run();
+            if (comptime warmup_eager) {
+                if (c.seen.count() >= 4 * max_graphs) c.seen.clearRetainingCapacity();
+                if (!c.seen.contains(slot)) {
+                    try c.seen.put(gpa, slot, {});
+                    return pass.run();
+                }
             }
+            if (c.map.count() >= max_graphs) c.evictLru();
             var exec = capture(stream, pass) catch |err| return c.fail(err, pass);
+            c.clock += 1;
             {
                 errdefer exec.deinit();
-                try c.map.put(gpa, slot, .{ .key = key, .exec = exec });
+                try c.map.put(gpa, slot, .{ .key = key, .exec = exec, .last_used = c.clock });
             }
             // The map owns exec: a failed first launch removes its entry, so no destroyed handle stays held.
             c.captures += 1;
-            if (c.captures % 64 == 1) std.log.info("{s} graphs: {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.captures, c.updates, c.replays, c.map.count() });
+            if (c.captures == 1 or (c.captures <= 64 and (c.captures & (c.captures - 1)) == 0) or c.captures % 64 == 0) {
+                std.log.info("{s} graphs: {d} captured, {d} updated, {d} replayed, {d} held, {d} evicted", .{
+                    @typeName(K), c.captures, c.updates, c.replays, c.map.count(), c.evictions,
+                });
+            }
             exec.launchOn(stream) catch |err| {
                 if (c.map.fetchRemove(slot)) |kv| {
                     var gone = kv.value.exec;

@@ -56,12 +56,27 @@ pub fn Snapshot(comptime B: type) type {
         }
         fn move(s: *Self, state: *State, save: bool) !void {
             var cursor: usize = 0;
-            try s.piece(state, state.layout.kv_bytes, state.layout.state_bytes, &cursor, save);
+            const sb = state.realStateBytes();
+            if (sb > 0) {
+                const live = try state.current(.{ .offset = 0, .bytes = sb });
+                if (cursor > s.bytes or live.len > s.bytes - cursor) return error.Qwen4SnapshotLayout;
+                if (save) try s.backend.copy(s.buffer, cursor, live.buffer, live.offset, live.len) else try s.backend.copy(live.buffer, live.offset, s.buffer, cursor, live.len);
+                cursor += live.len;
+            }
+            const kv_elem: usize = switch (state.layout.kv_format) {
+                .bf16 => 2,
+                .int8 => 1,
+            };
             for (state.layout.layers[0..state.layout.count]) |layer| {
                 if (layer.key.bytes == 0) continue;
-                const kv = s.at * s.c.kv_heads * s.c.head_dim * 2;
+                const kv = s.at * s.c.kv_heads * s.c.head_dim * kv_elem;
                 try s.piece(state, layer.key.offset, kv, &cursor, save);
                 try s.piece(state, layer.value.offset, kv, &cursor, save);
+                if (state.layout.kv_format == .int8) {
+                    const sc = s.at * s.c.kv_heads * 4;
+                    try s.piece(state, layer.key_scale.offset, sc, &cursor, save);
+                    try s.piece(state, layer.value_scale.offset, sc, &cursor, save);
+                }
                 try s.piece(state, layer.index.offset, s.at * s.c.index_dim * 2, &cursor, save);
                 try s.piece(state, layer.pooled.offset, s.at / s.c.index_ratio * s.c.index_dim * 2, &cursor, save);
             }
@@ -97,6 +112,8 @@ pub fn Snapshot(comptime B: type) type {
             state.base_pos = s.at;
             state.rows = 0;
             state.base_valid = false;
+            state.backup_slot = null;
+            state.compact_verified = false;
             state.phase = .ready;
         }
         pub fn restoreWithLogits(s: *Self, state: *State, key: [32]u8, last: anytype) !void {

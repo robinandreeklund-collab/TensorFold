@@ -150,14 +150,37 @@ pub fn many(h: *LaneHost) bool {
     const t0 = load.clock(h);
     h.core.addStreams(streams[0..n], errs[0..n], done[0..n]);
     load.creditBatch(h, jobs[0..n], done[0..n], t0); // one return, one credit: before any job reports alone
+    const batch_pub = h.runtime_opt;
+    const prev_pub = h.defer_publish;
+    if (batch_pub) h.defer_publish = true;
+    defer h.defer_publish = prev_pub;
+    var total_tokens: usize = 0;
+    var decode_tokens: usize = 0;
+    var need_pub = false;
     for (jobs[0..n], began[0..n], errs[0..n]) |job, at, err| {
         if (err) |e| {
             _ = h.failedPass(job, e);
             continue;
         }
         h.prefilled(job, at);
-        _ = h.deliver(job);
+        if (!batch_pub) {
+            _ = h.deliver(job);
+            continue;
+        }
+        need_pub = true;
+        const d = h.sendDeferred(job);
+        total_tokens += d.total;
+        decode_tokens += d.decode;
+        if (job.stream.finished) {
+            h.remove(job);
+            @import("lane_host_status.zig").noteDecodedBatch(h, total_tokens, decode_tokens, true);
+            total_tokens = 0;
+            decode_tokens = 0;
+            need_pub = false;
+            h.finishStream(job);
+        }
     }
+    if (batch_pub and (total_tokens > 0 or need_pub)) @import("lane_host_status.zig").noteDecodedBatch(h, total_tokens, decode_tokens, true);
     return took;
 }
 

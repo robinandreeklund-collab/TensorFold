@@ -2,6 +2,7 @@
 const std = @import("std");
 const sampling = @import("sampling.zig");
 const reference = @import("sampling_reference.zig");
+const wide = @import("sampling_wide.zig");
 const t = std.testing;
 const gpa = std.heap.c_allocator; // the draws only; the race tests check leaks and that a race allocates nothing
 
@@ -184,5 +185,30 @@ test "host sampling identity: a vocabulary-wide bf16 row draws main's token at s
         const s: sampling.Sampling = .{ .seed = r.int(u64), .temperature = temperature, .top_k = 0, .top_p = 1, .min_p = min_p };
         const position = r.int(u64);
         try t.expectEqual(try mainChoose(values, ids, position, s), try sampling.choose(gpa, values, ids, position, s));
+    };
+}
+
+test "host sampling identity: a full-vocabulary bf16 row under top_p alone draws main's token without the sort" {
+    const width = 248320;
+    const words = try t.allocator.alloc(u16, width);
+    defer t.allocator.free(words);
+    const values = try t.allocator.alloc(f64, width);
+    defer t.allocator.free(values);
+    const ids = try t.allocator.alloc(u64, width);
+    defer t.allocator.free(ids);
+    var prng: std.Random.DefaultPrng = .init(248320);
+    const r = prng.random();
+    for (words, values, ids, 0..) |*w, *v, *id, i| {
+        w.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(r.floatNorm(f64) * 2.5 - 4)))) >> 16);
+        if (i % 97 == 0) w.* = if (r.boolean()) 0x8000 else 0; // signed zeros among the ties
+        v.* = @as(f32, @bitCast(@as(u32, w.*) << 16));
+        id.* = i;
+    }
+    for ([_]f64{ 0.7, 1 }) |temperature| for ([_]f64{ 0.95, 0.9, 0.5 }) |top_p| for ([_]f64{ 0, 0.05 }) |min_p| {
+        const s: sampling.Sampling = .{ .seed = r.int(u64), .temperature = temperature, .top_k = 0, .top_p = top_p, .min_p = min_p };
+        const position = r.int(u64);
+        const want = try mainChoose(values, ids, position, s);
+        try t.expectEqual(want, try sampling.choose(gpa, values, ids, position, s));
+        try t.expectEqual(want, (try wide.choose(t.allocator, words, null, position, s)).?);
     };
 }

@@ -67,6 +67,12 @@ pub const Fake = struct {
     fail_pieces: usize = 0, // the next this many `piece` calls fail with error.Unbound
     many_passes: usize = 0, // prefill_many calls that took their streams (batched())
     many_streams: usize = 0, // streams those calls prefilled
+    steps_calls: usize = 0, // prefill_steps calls (sharedSteps())
+    steps_streams: usize = 0, // streams those calls stepped
+    steps_rows_cap: u32 = 0, // prefill_steps row cap (0: uncapped)
+    steps_class_rows: u64 = 0, // short/long split threshold for prefill_steps
+    steps_mixed: usize = 0, // prefill_steps calls mixing short and long
+    steps_fail: ?anyerror = null, // next prefill_steps failure
     prefill_hook: ?*const fn (ctx: *anyopaque, s: *Stream, chunk: usize) void = null,
     prefill_hook_ctx: ?*anyopaque = null,
     release_hook: ?*const fn (ctx: *anyopaque, s: *Stream) void = null, // after a stream's release, as a backend ending another
@@ -138,6 +144,27 @@ pub const Fake = struct {
     /// The same target filling its prompt a chunk a call (`prefill_chunks`), as a backend with `prefill_step`.
     pub fn stepped(x: *Fake) be.Backend {
         return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .reports_fill = true }, .chunk_invariant = true };
+    }
+
+    pub fn sharedSteps(x: *Fake) be.Backend {
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .prefill_steps = prefillSteps, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .reports_fill = true }, .chunk_invariant = true };
+    }
+
+    fn prefillSteps(ptr: *anyopaque, ss: []const *Stream, max_rows: u32, rows: []u32, done: []bool, errs: []?anyerror) anyerror!void {
+        const x = self(ptr);
+        x.steps_calls += 1;
+        if (x.steps_fail) |err| { x.steps_fail = null; return err; }
+        if (x.steps_class_rows > 0) for (ss[1..]) |s| if ((s.prompt_len <= x.steps_class_rows) != (ss[0].prompt_len <= x.steps_class_rows)) { x.steps_mixed += 1; break; };
+        var used: u32 = 0;
+        for (ss, rows, done, errs) |s, *r, *d, *err| {
+            r.* = 0; d.* = false; err.* = null;
+            if (x.steps_rows_cap > 0 and used >= x.steps_rows_cap) continue;
+            const before = s.fill_at.load(.monotonic);
+            d.* = prefillStep(ptr, s, max_rows) catch |e| { err.* = e; continue; };
+            x.steps_streams += 1;
+            r.* = @max(1, s.fill_at.load(.monotonic) -| before);
+            used += r.*;
+        }
     }
 
     pub fn batchedSteps(x: *Fake) be.Backend {

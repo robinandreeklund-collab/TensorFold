@@ -3,6 +3,7 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const schema = @import("weights.zig");
 const Reader = @import("reader.zig").Reader;
+const fitq_pack = @import("fitq_pack.zig");
 const wo = @import("core").weight_only;
 const st = @import("core").safetensors;
 const quant = @import("core").quant;
@@ -22,6 +23,7 @@ pub fn Placed(comptime B: type) type {
             scales: B.Buffer,
             biases: B.Buffer,
             params: wo.Params,
+            fitq_index: ?u32 = null,
         };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
@@ -31,9 +33,20 @@ pub fn Placed(comptime B: type) type {
         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
         allocations: std.ArrayList(B.Buffer) = .empty,
+        fitq_matrices: std.ArrayList([]const u8) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        /// n-gram table shard records by table, resolved once (decode looks rows up every token)
+        ngram_cache: [4]NgramCache = @splat(.{}),
+        /// the token table's record, resolved once
+        embed_name: []const u8 = "",
+        embed_rec: ?*const @import("core").fitq.Record = null,
+        const NgramCache = struct {
+            name: []const u8 = "",
+            rows: usize = 0,
+            recs: [256]?*const @import("core").fitq.Record = @splat(null),
+        };
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
             defer out.storage.deinit();
@@ -79,7 +92,7 @@ pub fn Placed(comptime B: type) type {
             return self.put(t.bytes);
         }
         pub fn take(self: *Self, name: []const u8, want: schema.Want) !void {
-            if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .table_scale) return;
+            if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .int8row_table or want.role == .table_scale) return;
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
             if (want.role != .matrix and want.role != .embedding) {
@@ -100,6 +113,27 @@ pub fn Placed(comptime B: type) type {
                 const key = try mem.dupe(u8, name);
                 try self.vectors.put(mem, key, try self.put(std.mem.sliceAsBytes(widened)));
                 return;
+            }
+            if (self.reader.fitq != null) {
+                var kbuf: [320]u8 = undefined;
+                const wname = try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name});
+                const rec = self.reader.fitqRecord(wname) orelse return error.TensorNotFound;
+                if (rec.kind == .@"packed" or rec.kind == .plain8) {
+                    if (self.dry) return;
+                    const idx: u32 = @intCast(self.fitq_matrices.items.len);
+                    try self.fitq_matrices.append(self.a, try mem.dupe(u8, wname));
+                    const p: wo.Params = .{
+                        .rows = 1,
+                        .n = @intCast(want.shape.dims[0]),
+                        .k = @intCast(want.shape.dims[1]),
+                        .format = .bf16,
+                        .group = 64,
+                        .scale_kind = .bf16,
+                        .global_scale = 1,
+                    };
+                    try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = self.dummy, .scales = self.dummy, .biases = self.dummy, .params = p, .fitq_index = idx });
+                    return;
+                }
             }
             const recipe = want.recipe;
             const scale = switch (recipe.format) {
@@ -135,6 +169,23 @@ pub fn Placed(comptime B: type) type {
         }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (self.reader.fitq != null) {
+                var kbuf: [320]u8 = undefined;
+                if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                    const first = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
+                    if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                    const shard_id = id / first.shape[0];
+                    if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                    const part = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse return error.Qwen4MoeTableShardShape;
+                    return fitq_pack.decodeInt8Row(part, id % first.shape[0], out);
+                }
+                const rec = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+                if (rec.kind == .int8row) return fitq_pack.decodeInt8Row(rec, id, out);
+                const w = try fitq_pack.exactTensor(rec);
+                if (w.dtype != .bf16 or w.rank != 2 or id >= w.shape[0] or w.shape[1] != out.len) return error.Qwen4LookupShape;
+                for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * out.len + i) ..][0..2], .little);
+                return;
+            }
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
                 const first = try self.tensor(name, "shard_0.weight");
                 if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
@@ -201,6 +252,90 @@ pub fn Placed(comptime B: type) type {
                 value.* = quant.convert.bf16(decoded);
             }
         }
+        /// Batched token row lookup into a contiguous [ids.len * width] BF16 buffer, resolving the table once.
+        pub fn lookupBatch(self: *Self, name: []const u8, ids: []const u32, width: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (out.len != try std.math.mul(usize, ids.len, width)) return error.Qwen4LookupShape;
+            if (ids.len == 0) return;
+            if (self.reader.fitq != null) {
+                var kbuf: [320]u8 = undefined;
+                const rec = if (self.embed_rec != null and std.mem.eql(u8, self.embed_name, name)) self.embed_rec.? else blk: {
+                    const r = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+                    self.embed_name = try self.storage.allocator().dupe(u8, name);
+                    self.embed_rec = r;
+                    break :blk r;
+                };
+                if (rec.kind == .int8row) {
+                    for (ids, 0..) |id, r| try fitq_pack.decodeInt8Row(rec, id, out[r * width ..][0..width]);
+                    return;
+                }
+                const w = try fitq_pack.exactTensor(rec);
+                if (w.dtype != .bf16 or w.rank != 2 or w.shape[1] != width) return error.Qwen4LookupShape;
+                for (ids, 0..) |id, r| {
+                    if (id >= w.shape[0]) return error.Qwen4LookupShape;
+                    const dst = out[r * width ..][0..width];
+                    for (dst, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * width + i) ..][0..2], .little);
+                }
+                return;
+            }
+            for (ids, 0..) |id, r| try self.lookup(name, id, out[r * width ..][0..width], problem);
+        }
+        /// Batched PLE n-gram table lookup into a contiguous [ids.len * width] BF16 buffer, caching shard records.
+        pub fn lookupNgramBatch(self: *Self, name: []const u8, ids: []const usize, width: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (out.len != try std.math.mul(usize, ids.len, width)) return error.Qwen4LookupShape;
+            if (ids.len == 0) return;
+            if (self.reader.fitq != null and self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                var kbuf: [320]u8 = undefined;
+                const slot: ?*NgramCache = blk: {
+                    for (&self.ngram_cache) |*c| if (c.rows != 0 and std.mem.eql(u8, c.name, name)) break :blk c;
+                    for (&self.ngram_cache) |*c| if (c.rows == 0) break :blk c;
+                    break :blk null;
+                };
+                var local: [256]?*const @import("core").fitq.Record = @splat(null);
+                const fresh = if (slot) |s| s.rows == 0 else true;
+                const first = if (!fresh) slot.?.recs[0].? else self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
+                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != width) return error.Qwen4MoeTableShardShape;
+                const shard_rows = first.shape[0];
+                if (fresh) if (slot) |s| {
+                    s.name = try self.storage.allocator().dupe(u8, name);
+                    s.rows = shard_rows;
+                    s.recs = @splat(null);
+                };
+                const cache: *[256]?*const @import("core").fitq.Record = if (slot) |s| &s.recs else &local;
+                cache[0] = first;
+                // the rows are scattered over the mapped table: touch every row and scale first so their misses
+                // overlap, then decode (same values)
+                var parts: [64]?*const @import("core").fitq.Record = @splat(null);
+                if (ids.len <= parts.len) for (ids, 0..) |id, r| {
+                    const shard_id = id / shard_rows;
+                    if (shard_id >= self.c.ngram_parts or shard_id >= cache.len) break;
+                    const part = cache[shard_id] orelse (self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse break);
+                    cache[shard_id] = part;
+                    parts[r] = part;
+                    const row = id % shard_rows;
+                    const u = part.parts.u8;
+                    const s = part.parts.scale;
+                    if (part.rank == 2 and (row + 1) * part.shape[1] <= u.len and row * 2 + 2 <= s.len) {
+                        const base = row * part.shape[1];
+                        var off: usize = 0;
+                        while (off < part.shape[1]) : (off += 64) @prefetch(u.ptr + base + off, .{});
+                        @prefetch(s.ptr + row * 2, .{});
+                    }
+                };
+                for (ids, 0..) |id, r| {
+                    const shard_id = id / shard_rows;
+                    if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                    const part = if (shard_id < cache.len) blk: {
+                        if (cache[shard_id]) |hit| break :blk hit;
+                        const rec = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse return error.Qwen4MoeTableShardShape;
+                        cache[shard_id] = rec;
+                        break :blk rec;
+                    } else self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse return error.Qwen4MoeTableShardShape;
+                    try fitq_pack.decodeInt8Row(part, id % shard_rows, out[r * width ..][0..width]);
+                }
+                return;
+            }
+            for (ids, 0..) |id, r| try self.lookup(name, id, out[r * width ..][0..width], problem);
+        }
         /// A failed drain retains every allocation and mapping owner for a retry or explicit engine teardown.
         pub fn close(self: *Self) !void {
             try self.backend.drain();
@@ -212,6 +347,7 @@ pub fn Placed(comptime B: type) type {
         }
         fn drop(self: *Self) void {
             for (self.allocations.items) |buffer| self.backend.release(buffer);
+            self.fitq_matrices.deinit(self.a);
             self.allocations.deinit(self.a);
             self.storage.deinit();
             self.* = undefined;

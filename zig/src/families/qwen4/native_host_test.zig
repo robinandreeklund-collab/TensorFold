@@ -55,7 +55,7 @@ test "Qwen4 native host: advertised capabilities, real shared host startup and f
     try t.expectEqualStrings("qwen4", info.name);
     try t.expectEqual(@as(u32, 2), info.lanes);
     try t.expect(!info.plain_only and !info.greedy_only and info.structures and info.loop_guard and info.answer_limit);
-    try t.expectEqual(@as(u32, 16), info.prefill_step);
+    try t.expectEqual(@as(u32, if (support.G.kind == .cuda) 32 else 16), info.prefill_step);
     try t.expect(!info.prompt_cache and !info.warm_turns);
     try t.expect(info.vision == null and !info.logprobs and !info.prompt_logprobs);
     P.live.?.storage.fail_drain = true;
@@ -140,4 +140,61 @@ test "Qwen4 native host: public requests share the core and kept prompt state th
     try plain.wait();
     try t.expectEqual(@as(u32, 0), plain.cached);
     try t.expectEqualSlices(u32, first.tokens[0..first.count], plain.tokens[0..plain.count]);
+}
+
+test "Qwen4 native host: plain_only (--no-drafts) runs window=1 with multi-stream shared decode" {
+    var f = try fixture.Fixture.open();
+    defer f.close();
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{f.tmp.sub_path});
+    const H = @import("native_host.zig").Host(P, Api, L);
+    var problem: @import("config.zig").Problem = .{};
+    const opened = try H.open(a, std.testing.io, .{ .dir = path, .model_type = "qwen4", .context = 48, .lanes = 2, .lanes_fixed = true, .drafts = false, .prompt_cache_gib = 0 }, &problem);
+    defer opened.close(opened.ctx);
+    const info = opened.engine.info();
+    try t.expect(info.plain_only);
+    try t.expectEqual(@as(u32, if (support.G.kind == .cuda) 48 else 16), info.prefill_step);
+    var tokens: [20]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast(i % 29);
+    const request: Api.Request = .{ .prompt = &tokens, .max_tokens = 4, .drafts = false };
+    var a_box: Box = .{};
+    var b_box: Box = .{};
+    try opened.engine.submit(1, &request, .{ .ctx = &a_box, .event = Box.event });
+    try opened.engine.submit(2, &request, .{ .ctx = &b_box, .event = Box.event });
+    try a_box.wait();
+    try b_box.wait();
+    try t.expectEqual(@as(usize, 4), a_box.count);
+    try t.expectEqualSlices(u32, a_box.tokens[0..a_box.count], b_box.tokens[0..b_box.count]);
+}
+
+test "Qwen4 native host: honest DFlash2 reserve and automatic leftover prompt-cache sizing" {
+    const nh = @import("native_host.zig");
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+
+    // 8.00 bpw plain8 drafter (522,635,968 B) + 64 MiB scratch + streams*11 MiB KV rings + (streams+1)*step*5*2048*2 taps.
+    const dr8: u64 = 522_635_968;
+    const r_1x1024 = nh.dflash2ReserveBytes(1, 1024, 8, 2048, dr8);
+    try t.expectEqual(dr8 + 64 * mib + 11 * mib + 2 * 1024 * 5 * 2048 * 2, r_1x1024);
+
+    const r_4x512 = nh.dflash2ReserveBytes(4, 512, 8, 2048, dr8);
+    try t.expectEqual(dr8 + 64 * mib + 44 * mib + 5 * 512 * 5 * 2048 * 2, r_4x512);
+
+    // Fallback when drafter file size is unavailable uses 512 MiB for weights.
+    const r_fb = nh.dflash2ReserveBytes(1, 512, 8, 2048, 0);
+    try t.expectEqual(512 * mib + 64 * mib + 11 * mib + 2 * 512 * 5 * 2048 * 2, r_fb);
+
+    // RTX 3090 1x256K (~23,154 MiB room at 1 GiB reserve): claims actual ~3.2 GiB leftover instead of room/10.
+    const room_3090: u64 = 23_154 * mib;
+    const cache_1x256k = nh.autoPromptCacheBytes(room_3090, 19_100 * mib, 1 * mib, r_1x1024, 208 * mib);
+    try t.expect(cache_1x256k > 3 * gib and cache_1x256k < 4 * gib);
+
+    // RTX 3090 4x96K: claims actual ~1.7-2.0 GiB leftover instead of dropping to 0.
+    const cache_4x96k = nh.autoPromptCacheBytes(room_3090, 20_500 * mib, 1 * mib, r_4x512, 256 * mib);
+    try t.expect(cache_4x96k > (1500 * mib) and cache_4x96k < (2200 * mib));
+
+    // Tight headroom returns 0 without underflow; 64 GB card caps auto cache at 8 GiB.
+    try t.expectEqual(@as(u64, 0), nh.autoPromptCacheBytes(20 * gib, 20 * gib, 1 * mib, r_4x512, 256 * mib));
+    try t.expectEqual(8 * gib, nh.autoPromptCacheBytes(62 * gib, 30 * gib, 1 * mib, r_4x512, 256 * mib));
 }

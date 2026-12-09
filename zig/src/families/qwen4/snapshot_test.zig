@@ -19,9 +19,10 @@ test "Qwen4 prompt state: exact frame and KV prefix, complete pooled blocks, dif
     var dest = try State.open(a, &b, &c, 64, 4, std.math.maxInt(u64));
     defer dest.close() catch unreachable;
     try s.reset();
-    try s.begin(3);
-    try support.complete(&s, &.{ 1, 2, 3 });
-    try s.keep(3);
+    try s.begin(4);
+    try support.complete(&s, &.{ 1, 2, 3, 4 });
+    try s.keep(4); // edge-slot swap moves live_slot != 0; snapshot must read active live_slot
+    try std.testing.expect(s.live_slot != 0);
     const l = s.layout.layers[1];
     const d = dest.layout.layers[1];
     for ([_]@import("state_layout.zig").Range{ l.key, l.value, l.index, l.pooled }, 0..) |range, i| @memset(s.buffer[range.offset..][0..range.bytes], @intCast(41 + i));
@@ -32,16 +33,16 @@ test "Qwen4 prompt state: exact frame and KV prefix, complete pooled blocks, dif
     try snap.restore(&dest, @splat(1));
     try std.testing.expectEqualSlices(u8, try prefix(&s), try prefix(&dest));
     try std.testing.expectEqualSlices(u32, s.history(), dest.history());
-    const lengths = [_]usize{ 3 * c.kv_heads * c.head_dim * 2, 3 * c.kv_heads * c.head_dim * 2, 3 * c.index_dim * 2, 3 / c.index_ratio * c.index_dim * 2 };
+    const lengths = [_]usize{ 4 * c.kv_heads * c.head_dim * 2, 4 * c.kv_heads * c.head_dim * 2, 4 * c.index_dim * 2, 4 / c.index_ratio * c.index_dim * 2 };
     for ([_]@import("state_layout.zig").Range{ d.key, d.value, d.index, d.pooled }, lengths, 0..) |range, n, i| {
         for (dest.buffer[range.offset..][0..n]) |byte| try std.testing.expectEqual(@as(u8, @intCast(41 + i)), byte);
         try std.testing.expectEqual(@as(u8, 0xcc), dest.buffer[range.offset + n]);
     }
     try std.testing.expectEqual(charge, snap.charged);
     try dest.begin(1);
-    try support.complete(&dest, &.{4});
+    try support.complete(&dest, &.{5});
     try dest.keep(1);
-    try std.testing.expectEqual(@as(usize, 4), dest.pos);
+    try std.testing.expectEqual(@as(usize, 5), dest.pos);
 }
 test "Qwen4 prompt state: budget, identity and unpublished snapshots refuse without allocation or mutation" {
     var p: cfg.Problem = .{};

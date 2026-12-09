@@ -158,3 +158,43 @@ test "Qwen4 engine owner: whole-path budget before allocation, shared rows, exac
     try e.close();
     try t.expectEqual(@as(usize, 0), b.held);
 }
+
+test "Qwen4 engine owner: decoupled chunked prefill and compact batched verify keep all slots exact" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const text = @embedFile("fixtures/native-dense.json");
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(a, text, &p);
+    defer c.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = text });
+    try @import("reader_fixture.zig").write(tmp, mem, &c, false);
+    const path = try std.fmt.allocPrint(mem, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const E = @import("engine.zig").Engine(G);
+    var b: B = .{};
+    const o: @import("native_admission.zig").Options = .{ .capacity = 32, .window = 4, .prefill_step = 12, .streams = 2, .budget = std.math.maxInt(u64) };
+    const e = try E.open(a, std.testing.io, path, &b, o, &p, Loader{});
+    defer e.close() catch unreachable;
+    try t.expectEqual(@as(usize, 12), e.plan.rows);
+    try t.expectEqual(@as(usize, 4), e.plan.work_frames);
+    const left = try e.lease();
+    const right = try e.lease();
+    // Chunked prefill exceeds window (12 > 4) in one single forward pass.
+    try e.forwardPrefill(left, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &p);
+    try t.expectEqual(@as(usize, 12), left.state.pos);
+    try t.expect(left.has_logits);
+    try t.expectEqual(@as(usize, 12), e.gpu.project_rows);
+    try e.forwardPrefill(right, &.{ 3, 4 }, &p);
+    try t.expectEqual(@as(usize, 2), right.state.pos);
+    // Compact verify: 4 + 4 = 8 rows > work_frames = 4 runs both streams in 1 batch and settles partial + full keeps.
+    try e.forward(&.{ .{ .state = &left.state, .tokens = &.{ 1, 2, 3, 4 } }, .{ .state = &right.state, .tokens = &.{ 5, 6, 7, 8 } } }, E.NoDraw{}, &p);
+    try t.expect(left.state.compact_verified and right.state.compact_verified);
+    try e.keepBatch(&.{ left, right }, &.{ 2, 4 });
+    try t.expectEqual(@as(usize, 14), left.state.pos);
+    try t.expect(!left.has_logits);
+    try t.expectEqual(@as(usize, 6), right.state.pos);
+    try t.expect(right.has_logits);
+    try t.expect(b.held <= e.plan.device);
+}

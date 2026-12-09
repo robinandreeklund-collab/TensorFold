@@ -82,9 +82,10 @@ pub const Conn = struct {
     hidden: output.State = .{},
     /// Answers ``peerGone`` in place of the socket probe (a WebSocket session reads its own frames).
     gone_hook: ?GoneHook = null,
+    runtime_opt: bool = true,
 
     pub fn init(gpa: Allocator, fd: posix.socket_t, peer: []const u8) !Conn {
-        return .{ .fd = fd, .peer = peer, .gpa = gpa, .buf = try gpa.alloc(u8, 2 * max_line + 8192) };
+        return .{ .fd = fd, .peer = peer, .gpa = gpa, .buf = try gpa.alloc(u8, 2 * max_line + 8192), .runtime_opt = @import("http_write_opt.zig").enabled() };
     }
 
     pub fn deinit(c: *Conn) void {
@@ -200,6 +201,7 @@ pub const Conn = struct {
     pub fn writeAll(c: *Conn, data: []const u8) error{Closed}!void {
         if (c.broken) return error.Closed;
         if (c.write_hooks) |h| return h.write(h.ctx, data) catch c.fail();
+        if (c.runtime_opt) return @import("http_write_opt.zig").writeAll(c.fd, c.timeouts.write_ms, data) catch c.fail();
         var sent: usize = 0;
         while (sent < data.len) {
             var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.OUT, .revents = 0 }};
