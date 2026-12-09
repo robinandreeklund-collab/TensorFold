@@ -425,25 +425,21 @@ pub fn snap_ready(ptr: *engine.Engine, budget: u64) !u64 {
     if (ptr.snap_setup) |s| try s.run(s.ptr, budget) else try ptr.prepareSnapshots(budget);
     return 0; // the store accounts both held and spare pages through its vtable
 }
-
 fn readySnapshots(ptr: *anyopaque, budget: u64) !void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     const x: follow.Leader = .{ .e = own.e, .link = &own.link }; // its steps wake the ranks asleep on their lines
     try x.snapshots(budget);
     try x.idle(); // no stream yet: they sleep again until the first
 }
-
 pub fn snap_charged(ptr: *anyopaque, saved: *anyopaque) u64 {
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
     const k: *engine.Kept = @ptrCast(@alignCast(saved));
     return e.snaps.get(k.id).?.lease.ids.items.len * snapshots.pages.page;
 }
-
 pub fn snap_spare(ptr: *anyopaque) u64 {
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
     return if (e.snap_pages) |*p| p.spare() else 0;
 }
-
 pub fn snap_reuses(ptr: *anyopaque, at: u32) bool {
     return snap_spare(ptr) >= snap_bytes(ptr, at);
 }
@@ -495,14 +491,12 @@ pub fn share_attach(ptr: *anyopaque, prompts: ?kp.Prompts) void {
 
 /// TF_KV_SHARE: rows past the store's pages are each rank's snapshots, paid by the cache's room: it makes no pages.
 pub const share_kept_ppm: u32 = 0;
-
 pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
     const k: *engine.Kept = @ptrCast(@alignCast(saved));
     e.dropState(k.id);
     e.gpa.destroy(k);
 }
-
 fn close(ptr: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     const rank: u32 = @intCast(own.group.rank);
@@ -560,20 +554,16 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         else => startup.explain(err), // TF_GLM_KV_SPLIT's refusals
     };
 }
-
 test {
     _ = place_mod;
     _ = @import("cuda_native_limits.zig");
 }
-
 test "a checkpoint refused for its format, at the entry or by the loader, is explained" {
     for ([_]anyerror{ error.NotModelOpt, error.UnsupportedQuant, error.UnreadableFormat, error.UnreadableExl3 }) |e| try std.testing.expect(explain(null, e) != null);
 }
-
 test "TF_KV_SHARE past the slots a startup plan holds is refused, and the refusal is explained" {
     try std.testing.expect(share_mod.tooMany(kv.most_snaps + 1) and explain(null, error.GlmShareTooMany) != null);
 }
-
 test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and other values page like on" {
     try std.testing.expect(!try paging(null, 1, false));
     try std.testing.expect(!try paging("auto", 1, false));
@@ -589,7 +579,6 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
         try std.testing.expect(try paging("all", w, false));
     }
 }
-
 test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all are refused by name" {
     for ([_]usize{ 1, 2, 3, 16 }) |w| {
         try std.testing.expect(!try paging(null, w, true));
@@ -600,12 +589,10 @@ test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank c
     }
     for ([_]anyerror{ error.Fp8OnPages, error.GlmKvHostNeedsPages, error.KvSplitShare }) |e| try std.testing.expect(explain(null, e) != null);
 }
-
 test "the plan's window, the context and a verify window, takes the pages of a stream's table at that capacity" {
     const l: kv.Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = @import("cuda_state.zig").page_rows, .snap_bytes = 0 };
     for ([_]usize{ 8192, 8191, 245_760, 524_288 - 33, 524_288 - 32, 524_288 - 31, 1_048_576, 2_097_152, 2_097_152 + 1 }) |context| {
         try std.testing.expectEqual(pages_mod.tableLen(capacity(context)), l.pages(context + window_rows));
     }
 }
-
 pub const linkCapacity = @import("cuda_link.zig").linkCapacity;
