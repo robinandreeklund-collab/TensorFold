@@ -526,7 +526,6 @@ fn release(own: *Owned) void {
     if (own.benchmark_group) |b| own.gpa.free(b);
     own.gpa.destroy(own);
 }
-
 /// The server's words for this family's refusals.
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
@@ -556,19 +555,15 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         else => startup.explain(err), // TF_GLM_KV_SPLIT's refusals
     };
 }
-
 test {
     _ = place_mod;
 }
-
 test "a checkpoint refused for its format, at the entry or by the loader, is explained" {
     for ([_]anyerror{ error.NotModelOpt, error.UnsupportedQuant, error.UnreadableFormat, error.UnreadableExl3 }) |e| try std.testing.expect(explain(null, e) != null);
 }
-
 test "TF_KV_SHARE past the slots a startup plan holds is refused, and the refusal is explained" {
     try std.testing.expect(share_mod.tooMany(kv.most_snaps + 1) and explain(null, error.GlmShareTooMany) != null);
 }
-
 test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and other values page like on" {
     try std.testing.expect(!try paging(null, 1, false));
     try std.testing.expect(!try paging("auto", 1, false));
@@ -584,7 +579,6 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
         try std.testing.expect(try paging("all", w, false));
     }
 }
-
 test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all are refused by name" {
     for ([_]usize{ 1, 2, 3, 16 }) |w| {
         try std.testing.expect(!try paging(null, w, true));
@@ -595,12 +589,10 @@ test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank c
     }
     for ([_]anyerror{ error.Fp8OnPages, error.GlmKvHostNeedsPages, error.KvSplitShare }) |e| try std.testing.expect(explain(null, e) != null);
 }
-
 test "the plan's window, the context and a verify window, takes the pages of a stream's table at that capacity" {
     const l: kv.Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = @import("cuda_state.zig").page_rows, .snap_bytes = 0 };
     for ([_]usize{ 8192, 8191, 245_760, 524_288 - 33, 524_288 - 32, 524_288 - 31, 1_048_576, 2_097_152, 2_097_152 + 1 }) |context| {
         try std.testing.expectEqual(pages_mod.tableLen(capacity(context)), l.pages(context + window_rows));
     }
 }
-
 pub const linkCapacity = @import("cuda_link.zig").linkCapacity;

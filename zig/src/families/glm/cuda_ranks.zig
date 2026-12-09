@@ -127,7 +127,7 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
-        s.kept_slot = try @import("cuda_env.zig").keptSlot(get, problem);
+        s.kept_slot = try keptSlot(get, problem);
         if (get("TF_GLM_PAIR_EXPERTS")) |v| {
             if (std.mem.eql(u8, v, "1")) s.pair_experts = true else if (std.mem.eql(u8, v, "0")) s.pair_experts = false else {
                 problem.* = "TF_GLM_PAIR_EXPERTS: 0 or 1";
@@ -233,6 +233,14 @@ pub const Settings = struct {
         return s;
     }
 };
+/// TF_GLM_KEPT_SLOT=1 retains a finished sequence's latent rows; 0 restores copy-on-finish.
+pub fn keptSlot(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
+    const v = get("TF_GLM_KEPT_SLOT") orelse return true;
+    if (std.mem.eql(u8, v, "1")) return true;
+    if (std.mem.eql(u8, v, "0")) return false;
+    problem.* = "TF_GLM_KEPT_SLOT: 0 or 1";
+    return error.BadSetting;
+}
 /// The most ranks a world holds: rank 0's greedy pick gathers every rank's top-1 into one host array of this size.
 pub const max_world = 16;
 /// A setting by name (null when unset): a registered switch through the profile registry, the rest as before.
