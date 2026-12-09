@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // BF16-activation projections over raw BF16, MLX4/8, FP8 and NVFP4 checkpoint layouts,
 // plus fast vectorized M=1 BF16 GEMV, multi-CTA Split-K small-N projection, BK=64 & BK=32 Tensor Core
 // BF16 GEMM with single-launch deterministic Split-K, multi-destination fusion, fused HC epilogues,
@@ -41,7 +42,7 @@ __device__ __forceinline__ void tf_wo_run(const unsigned short* x, const unsigne
 }
 #define TF_WO_KERNEL(NAME, CONTROL) \
 extern "C" __global__ void __launch_bounds__(128) NAME(const unsigned short* x, const unsigned char* w, \
-const unsigned char* s, const unsigned char* b, unsigned short* out, TfWeightOnly p, int repetition) { \
+const unsigned char* s, const unsigned char* b, unsigned short* out, TfWeightOnly p, int repetition) { TF_PDL_TOP(); \
     tf_wo_run<CONTROL>(x, w, s, b, out, p, repetition); \
 }
 TF_WO_KERNEL(tf_qwen4_projection, 0)
@@ -101,7 +102,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_proj_vec(
     const unsigned short* __restrict__ x,
     const unsigned short* __restrict__ w,
     unsigned short* __restrict__ out,
-    int rows, int n, int k, int ldo) {
+    int rows, int n, int k, int ldo) { TF_PDL_TOP();
     const int col = blockIdx.x;
     const int row0 = blockIdx.y * 8;
     if (col >= n || row0 >= rows) return;
@@ -258,7 +259,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_gemv_m1_cta128(
     const unsigned short* __restrict__ x,
     TfBf16Multi parts,
     unsigned short* __restrict__ out,
-    int k) {
+    int k) { TF_PDL_TOP();
     const int gcol = static_cast<int>(blockIdx.x);
     if (gcol >= parts.total_n) return;
     const int tid = threadIdx.x;
@@ -298,7 +299,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_gemv_m1_r4(
     const unsigned short* __restrict__ x,
     TfBf16Multi parts,
     unsigned short* __restrict__ out,
-    int k) {
+    int k) { TF_PDL_TOP();
     const int warp_id = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int gcol0 = warp_id * 4;
@@ -385,7 +386,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_gemv_m1_cta256_u4(
     const __nv_bfloat16* __restrict__ x,
     TfBf16Multi parts,
     __nv_bfloat16* __restrict__ out,
-    int k, int act_mode) {
+    int k, int act_mode) { { const int pg = static_cast<int>(blockIdx.x); if (pg < parts.total_n) { const TfResolvedPart pp = tf_resolve_bf16_part(parts, pg); const char* wb = reinterpret_cast<const char*>(pp.w + static_cast<size_t>(pp.local_col) * k); for (int l = static_cast<int>(threadIdx.x); l * 128 < 2 * k; l += static_cast<int>(blockDim.x)) asm volatile("prefetch.global.L2 [%0];" ::"l"(wb + static_cast<size_t>(l) * 128)); } } TF_PDL_TOP();
     const int gcol = static_cast<int>(blockIdx.x);
     if (gcol >= parts.total_n) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -430,16 +431,41 @@ extern "C" __global__ void __launch_bounds__(64) qwen4_bf16_gemv_m1_cta64_u4(
     TfBf16Multi parts,
     __nv_bfloat16* __restrict__ out,
     int k, int act_mode) {
+    // K = 2048: the column's 4 KiB of weights go straight into registers before the dependency wait (static data),
+    // then the dot products run in the loop's own order: the same bits. Other K: an L2 prefetch before the wait.
     const int gcol = static_cast<int>(blockIdx.x);
-    if (gcol >= parts.total_n) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int k8 = k >> 3;
+    const bool k256 = k8 == 256 && gcol < parts.total_n;
+    uint4 wq[4];
+    if (gcol < parts.total_n) {
+        const TfResolvedPart pp = tf_resolve_bf16_part(parts, gcol);
+        if (k256) {
+            const uint4* wr0 = reinterpret_cast<const uint4*>(pp.w + static_cast<size_t>(pp.local_col) * k);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wq[j] = tf_ld_cs_u4(wr0 + tid + 64 * j);
+        } else {
+            const char* wb = reinterpret_cast<const char*>(pp.w + static_cast<size_t>(pp.local_col) * k);
+            for (int l = tid; l * 128 < 2 * k; l += static_cast<int>(blockDim.x)) asm volatile("prefetch.global.L2 [%0];" ::"l"(wb + static_cast<size_t>(l) * 128));
+        }
+    }
+    TF_PDL_TOP();
+    if (gcol >= parts.total_n) return;
     const TfResolvedPart rp = tf_resolve_bf16_part(parts, gcol);
     const uint4* w_row = reinterpret_cast<const uint4*>(rp.w + static_cast<size_t>(rp.local_col) * k);
     const uint4* xv = reinterpret_cast<const uint4*>(x);
-    const int k8 = k >> 3;
 
     float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
     int i = tid;
+    if (k256) {
+        const uint4 x0 = __ldg(xv + i),                x1 = __ldg(xv + i + 64);
+        const uint4 x2 = __ldg(xv + i + 128),          x3 = __ldg(xv + i + 192);
+        a0 = tf_bf16_dot8_fast(x0, wq[0], a0);
+        a1 = tf_bf16_dot8_fast(x1, wq[1], a1);
+        a2 = tf_bf16_dot8_fast(x2, wq[2], a2);
+        a3 = tf_bf16_dot8_fast(x3, wq[3], a3);
+        i += 256;
+    }
     for (; i + 192 < k8; i += 256) {
         const uint4 w0 = tf_ld_cs_u4(w_row + i),       w1 = tf_ld_cs_u4(w_row + i + 64);
         const uint4 w2 = tf_ld_cs_u4(w_row + i + 128), w3 = tf_ld_cs_u4(w_row + i + 192);
@@ -474,13 +500,41 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_gemv_m1_w1_u4(
     TfBf16Multi parts,
     __nv_bfloat16* __restrict__ out,
     int k, int act_mode) {
+    // K = 512 (shared.down): the warp's column (1 KiB) goes into registers before the dependency wait; the tail loop
+    // below then reads it in its own order: the same bits. Other K: an L2 prefetch before the wait.
     const int gcol = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
+    const int k8 = k >> 3;
+    const bool k64 = k8 == 64 && gcol < parts.total_n;
+    uint4 wq0 = make_uint4(0u, 0u, 0u, 0u), wq1 = make_uint4(0u, 0u, 0u, 0u);
+    if (gcol < parts.total_n) {
+        const TfResolvedPart pp = tf_resolve_bf16_part(parts, gcol);
+        if (k64) {
+            const uint4* wr0 = reinterpret_cast<const uint4*>(pp.w + static_cast<size_t>(pp.local_col) * k);
+            wq0 = __ldg(wr0 + lane); wq1 = __ldg(wr0 + lane + 32);
+        } else {
+            const char* wb = reinterpret_cast<const char*>(pp.w + static_cast<size_t>(pp.local_col) * k);
+            for (int l = lane; l * 128 < 2 * k; l += 32) asm volatile("prefetch.global.L2 [%0];" ::"l"(wb + static_cast<size_t>(l) * 128));
+        }
+    }
+    TF_PDL_TOP();
     if (gcol >= parts.total_n) return;
     const TfResolvedPart rp = tf_resolve_bf16_part(parts, gcol);
     const uint4* w_row = reinterpret_cast<const uint4*>(rp.w + static_cast<size_t>(rp.local_col) * k);
     const uint4* xv = reinterpret_cast<const uint4*>(x);
-    const int k8 = k >> 3;
+    if (k64) {
+        float acc = 0.f + 0.f;
+        acc = tf_bf16_dot8_fast(__ldg(xv + lane), wq0, acc);
+        acc = tf_bf16_dot8_fast(__ldg(xv + lane + 32), wq1, acc);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        if (lane == 0) {
+            __nv_bfloat16* dst = rp.out ? reinterpret_cast<__nv_bfloat16*>(rp.out) : out;
+            const int dst_col = (rp.out ? 0 : rp.col_off) + rp.local_col;
+            dst[dst_col] = (act_mode == 1) ? __ushort_as_bfloat16(tf_hc_act_s4_from_f32(acc)) : __float2bfloat16_rn(acc);
+        }
+        return;
+    }
 
     float a0 = 0.f, a1 = 0.f;
     int i = lane;
@@ -512,7 +566,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_gemv_m4_cta128(
     const __nv_bfloat16* __restrict__ x,
     TfBf16Multi parts,
     __nv_bfloat16* __restrict__ out,
-    int M, int k, int ldo, int act_mode) {
+    int M, int k, int ldo, int act_mode) { TF_PDL_TOP();
     const int gcol = static_cast<int>(blockIdx.x);
     if (gcol >= parts.total_n) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -567,7 +621,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_proj_small_n(
     const unsigned short* __restrict__ x,
     const unsigned short* __restrict__ w,
     unsigned short* __restrict__ out,
-    int rows, int n, int k, int ldo, int rows_per_cta) {
+    int rows, int n, int k, int ldo, int rows_per_cta) { TF_PDL_TOP();
     const int row0 = static_cast<int>(blockIdx.x) * rows_per_cta;
     if (row0 >= rows) return;
     int r_cnt = rows - row0;
@@ -689,6 +743,23 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_proj_small_n(
     }
 }
 
+// The decode step's staged inputs (token embeddings, PLE rows, lane descriptors) from page-locked mapped host memory
+// into device memory with plain loads: no copy-engine round trip before the graph. Segments 16-byte multiples.
+struct Qwen4StageCopy {
+    unsigned long long src[8];
+    unsigned long long dst[8];
+    unsigned int len[8];
+    int n;
+};
+extern "C" __global__ void __launch_bounds__(256) qwen4_stage_copy(const __grid_constant__ Qwen4StageCopy p) {
+    const int s = int(blockIdx.y);
+    if (s >= p.n) return;
+    const uint4* src = reinterpret_cast<const uint4*>(p.src[s]);
+    uint4* dst = reinterpret_cast<uint4*>(p.dst[s]);
+    const unsigned n16 = p.len[s] >> 4;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
 // Zero-Split-K per-(row, col) Small-N BF16 projection (grid=(rows, n, 1), blk=256).
 // 0-bit row-invariant across M=1..512 with ZERO __threadfence / atomicAdd overhead (2.21 us on hc.inject!).
 extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_proj_small_n_col(
@@ -698,23 +769,42 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_proj_small_n_col(
     int rows, int n, int k, int ldo) {
     const int row = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(blockIdx.y);
-    if (row >= rows || col >= n) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int k8 = k >> 3;
-    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * k);
     const uint4* wr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * k);
-
-    float a0 = 0.f, a1 = 0.f;
-    int i = tid;
-    for (; i + 256 < k8; i += 512) {
-        a0 = tf_bf16_dot8_acc(__ldg(xr + i),       __ldg(wr + i),       a0);
-        a1 = tf_bf16_dot8_acc(__ldg(xr + i + 256), __ldg(wr + i + 256), a1);
+    // K = 8192 (hc.inject): the column's weights are static, so they load into registers before the dependency wait;
+    // the dot products then run in the loop's own order (a0: i, i+512; a1: i+256, i+768): the same bits.
+    const bool k1024 = k8 == 1024 && row < rows && col < n;
+    uint4 wv[4];
+    if (k1024) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wv[j] = __ldg(wr + tid + 256 * j);
     }
-    float acc = a0 + a1;
-    for (; i < k8; i += 256) {
-        acc = tf_bf16_dot8_acc(__ldg(xr + i), __ldg(wr + i), acc);
+    TF_PDL_TOP();
+    if (row >= rows || col >= n) return;
+    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * k);
+
+    float acc;
+    if (k1024) {
+        float a0 = 0.f, a1 = 0.f;
+        a0 = tf_bf16_dot8_acc(__ldg(xr + tid),       wv[0], a0);
+        a1 = tf_bf16_dot8_acc(__ldg(xr + tid + 256), wv[1], a1);
+        a0 = tf_bf16_dot8_acc(__ldg(xr + tid + 512), wv[2], a0);
+        a1 = tf_bf16_dot8_acc(__ldg(xr + tid + 768), wv[3], a1);
+        acc = a0 + a1;
+    } else {
+        float a0 = 0.f, a1 = 0.f;
+        int i = tid;
+        for (; i + 256 < k8; i += 512) {
+            a0 = tf_bf16_dot8_acc(__ldg(xr + i),       __ldg(wr + i),       a0);
+            a1 = tf_bf16_dot8_acc(__ldg(xr + i + 256), __ldg(wr + i + 256), a1);
+        }
+        acc = a0 + a1;
+        for (; i < k8; i += 256) {
+            acc = tf_bf16_dot8_acc(__ldg(xr + i), __ldg(wr + i), acc);
+        }
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
 
@@ -736,7 +826,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_proj_small_n_sk(
     unsigned short* __restrict__ out,
     float* __restrict__ part,
     int* __restrict__ counters,
-    int rows, int n, int k, int ldo, int sk) {
+    int rows, int n, int k, int ldo, int sk) { TF_PDL_TOP();
     const int row = static_cast<int>(blockIdx.x);
     const int slice = static_cast<int>(blockIdx.z);
     if (row >= rows) return;
@@ -2329,7 +2419,7 @@ __device__ __forceinline__ void qwen4_bf16_tc64_32x32_body(
 
 extern "C" __global__ void __launch_bounds__(64) qwen4_bf16_tc32_16x16(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc32_body<16, 16, 1, 2, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2337,7 +2427,7 @@ extern "C" __global__ void __launch_bounds__(64) qwen4_bf16_tc32_16x16(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_16x32(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc32_body<16, 32, 1, 4, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2345,7 +2435,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_16x32(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_32x64(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc32_body<32, 64, 2, 2, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2353,7 +2443,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_32x64(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_64x64(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc32_body<64, 64, 2, 2, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2361,7 +2451,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc32_64x64(
 
 extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_tc32_64x128(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc32_body<64, 128, 2, 4, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2369,7 +2459,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_tc32_64x128(
 
 extern "C" __global__ void __launch_bounds__(32, 8) qwen4_bf16_tc64_16x8_w1(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_body<16, 8, 1, 1, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2377,7 +2467,7 @@ extern "C" __global__ void __launch_bounds__(32, 8) qwen4_bf16_tc64_16x8_w1(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_16x32(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_body<16, 32, 1, 4, 4>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2385,7 +2475,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_16x32(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_32x64(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_body<32, 64, 2, 2, 3>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2393,7 +2483,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_32x64(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_64x64(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_body<64, 64, 2, 2, 3>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2401,7 +2491,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_64x64(
 
 extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_tc64_64x128(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_body<64, 128, 2, 4, 3>(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2409,7 +2499,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_bf16_tc64_64x128(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_16x8_wk4(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK_INTER, int act_mode) {
+    int M, int K, int ldo, int SK_INTER, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_16x8_wk_body<4, 3>(x, parts, out, part, counters, M, K, ldo, SK_INTER, act_mode);
 #endif
@@ -2417,7 +2507,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_16x8_wk4(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_w16x8_wk4(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK_INTER, int act_mode) {
+    int M, int K, int ldo, int SK_INTER, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_w16_wk_body<4, 3, 8>(x, parts, out, part, counters, M, K, ldo, SK_INTER, act_mode);
 #endif
@@ -2425,7 +2515,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_w16x8_wk4(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_w16x16_wk4(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK_INTER, int act_mode) {
+    int M, int K, int ldo, int SK_INTER, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_w16_wk_body<4, 3, 16>(x, parts, out, part, counters, M, K, ldo, SK_INTER, act_mode);
 #endif
@@ -2433,7 +2523,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_w16x16_wk4(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_32x32(
     const __nv_bfloat16* x, TfBf16Multi parts, __nv_bfloat16* out, float* part, int* counters,
-    int M, int K, int ldo, int SK, int group_m, int act_mode) {
+    int M, int K, int ldo, int SK, int group_m, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_32x32_body(x, parts, out, part, counters, M, K, ldo, SK, group_m, act_mode);
 #endif
@@ -2594,7 +2684,7 @@ __device__ __forceinline__ void qwen4_bf16_tc64_sk_part_body(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_32x64_sep(
     const __nv_bfloat16* x, TfBf16Multi parts, float* part,
-    int M, int K, int SK, int group_m) {
+    int M, int K, int SK, int group_m) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_sk_part_body<32, 64, 2, 2, 2>(x, parts, part, M, K, SK, group_m);
 #endif
@@ -2602,7 +2692,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_32x64_sep(
 
 extern "C" __global__ void __launch_bounds__(128) qwen4_bf16_tc64_64x64_sep(
     const __nv_bfloat16* x, TfBf16Multi parts, float* part,
-    int M, int K, int SK, int group_m) {
+    int M, int K, int SK, int group_m) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     qwen4_bf16_tc64_sk_part_body<64, 64, 2, 2, 2>(x, parts, part, M, K, SK, group_m);
 #endif
@@ -2612,7 +2702,7 @@ extern "C" __global__ void __launch_bounds__(32) qwen4_bf16_sk_reduce(
     const float* __restrict__ part,
     TfBf16Multi parts,
     __nv_bfloat16* __restrict__ out,
-    int M, int ldo, int SK, int act_mode) {
+    int M, int ldo, int SK, int act_mode) { TF_PDL_TOP();
     const int N = parts.total_n;
     const int part_ld = (N + 3) & ~3;
     const int ld4 = part_ld >> 2;
@@ -2842,7 +2932,7 @@ __device__ __forceinline__ void qwen4_hc_up_mix_64x32d_k64_body(
 extern "C" __global__ void __launch_bounds__(128) qwen4_hc_up_mix_16x8d(
     const __nv_bfloat16* low, const unsigned short* w_up, const __nv_bfloat16* normed, __nv_bfloat16* mixed,
     const unsigned short* w_inj, __nv_bfloat16* inj_out,
-    int M, int D, int K) {
+    int M, int D, int K) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const int mix_tiles = D >> 3;
     if (static_cast<int>(blockIdx.x) >= mix_tiles) {
@@ -2973,7 +3063,7 @@ __device__ __forceinline__ void qwen4_hc_up_mix_32x16d_k64_body(
 extern "C" __global__ void __launch_bounds__(128) qwen4_hc_up_mix_32x16d(
     const __nv_bfloat16* low, const unsigned short* w_up, const __nv_bfloat16* normed, __nv_bfloat16* mixed,
     const unsigned short* w_inj, __nv_bfloat16* inj_out,
-    int M, int D, int K) {
+    int M, int D, int K) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const int mix_tiles = ((M + 31) >> 5) * (D >> 4);
     if (static_cast<int>(blockIdx.x) >= mix_tiles) {
@@ -2991,7 +3081,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_hc_up_mix_32x16d(
 extern "C" __global__ void __launch_bounds__(256) qwen4_hc_up_mix_64x32d(
     const __nv_bfloat16* low, const unsigned short* w_up, const __nv_bfloat16* normed, __nv_bfloat16* mixed,
     const unsigned short* w_inj, __nv_bfloat16* inj_out,
-    int M, int D, int K) {
+    int M, int D, int K) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const int mix_tiles = ((M + 63) >> 6) * (D >> 5);
     if (static_cast<int>(blockIdx.x) >= mix_tiles) {
@@ -3014,7 +3104,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_pack_cols(
     const unsigned short* __restrict__ s1, int c1, int w1,
     const unsigned short* __restrict__ s2, int c2, int w2,
     const unsigned short* __restrict__ s3, int c3, int w3,
-    int vec8) {
+    int vec8) { TF_PDL_TOP();
     const int row = blockIdx.y;
     if (row >= rows) return;
     const int idx = blockIdx.x * 256 + threadIdx.x;
@@ -3060,7 +3150,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_pack_cols(
 extern "C" __global__ void __launch_bounds__(256) qwen4_broadcast_streams(
     const unsigned short* __restrict__ src,
     unsigned short* __restrict__ dst,
-    int rows, int hidden, int streams, int vec8) {
+    int rows, int hidden, int streams, int vec8) { TF_PDL_TOP();
     const TF_INDEX idx = (TF_INDEX)blockIdx.x * 256 + threadIdx.x;
     if (vec8) {
         const int h8 = hidden >> 3;
@@ -3087,7 +3177,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) qwen4_bf16_regtc_w16x8_wk8(
     __nv_bfloat16* __restrict__ out,
     float* __restrict__ part,
     int* __restrict__ counters,
-    int M, int K, int ldo, int SK_INTER, int act_mode) {
+    int M, int K, int ldo, int SK_INTER, int act_mode) { TF_PDL_TOP();
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     using namespace qmm_frag;
     constexpr int WK = 8;
@@ -3191,3 +3281,5 @@ extern "C" __global__ void __launch_bounds__(256, 4) qwen4_bf16_regtc_w16x8_wk8(
     store_elem(g + 8, 2 * t + 1, sum.w);
 #endif
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

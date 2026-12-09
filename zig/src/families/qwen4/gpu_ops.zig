@@ -3,6 +3,8 @@ const std = @import("std");
 const graph = @import("hybrid_graph");
 const cfg = @import("config.zig");
 const arena_ = @import("arena.zig");
+/// A prompt chunk's image rows on the host: bf16 feature rows `width` wide, and each token's row or -1.
+pub const ImageRows = struct { feats: []const u16, src: []const i32, width: usize };
 pub fn Ops(comptime G: type) type {
     const B = G.Storage;
     const Model = @import("model.zig").Model(B);
@@ -52,6 +54,8 @@ pub fn Ops(comptime G: type) type {
         hidden: ?Tensor = null,
         layer_mark: usize = 0,
         last_row_only: bool = false,
+        /// Image rows that replace token embeddings in this pass (one `src` entry per token; -1 keeps the token's).
+        image: ?ImageRows = null,
         skip_head: bool = false,
         next_norm_slot: ?Tensor = null,
         prefused_norm: ?Tensor = null,
@@ -91,6 +95,7 @@ pub fn Ops(comptime G: type) type {
             if (tokens.len > 0) {
                 const used_staged = if (comptime has_batched_cuda) blk: {
                     if (o.batched) |bc| {
+                        if (o.image != null) return error.Qwen4ImageRows;
                         try o.gpu.broadcastEmbed(bc.embed_tensor, h, hidden, streams);
                         break :blk true;
                     }
@@ -100,6 +105,14 @@ pub fn Ops(comptime G: type) type {
                     const staged = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, hidden));
                     defer o.host.free(staged);
                     try o.model.weights.lookupBatch(o.model.embedding, tokens, hidden, staged, o.problem);
+                    if (o.image) |im| {
+                        if (im.src.len != tokens.len or im.width != hidden) return error.Qwen4ImageRows;
+                        for (im.src, 0..) |sr, r| if (sr >= 0) {
+                            const at = @as(usize, @intCast(sr)) * hidden;
+                            if (at + hidden > im.feats.len) return error.Qwen4ImageRows;
+                            @memcpy(staged[r * hidden ..][0..hidden], im.feats[at..][0..hidden]);
+                        };
+                    }
                     if (@hasDecl(G, "broadcastEmbed")) {
                         const mark = o.scratch.used;
                         defer o.scratch.rewind(mark) catch unreachable;
@@ -475,17 +488,27 @@ pub fn Ops(comptime G: type) type {
             const c = o.model.c;
             const heads = (c.ngram - 1) * c.ngram_heads;
             const width = c.ple_dim / heads;
-            const all_ids = try o.host.alloc(usize, try std.math.mul(usize, tokens.len, heads));
-            defer o.host.free(all_ids);
-            const tail = try o.host.alloc(u32, c.ngram - 1);
-            defer o.host.free(tail);
+            // decode steps (a token or a few) stay on the stack: no allocator round trips per token
+            const n_ids = try std.math.mul(usize, tokens.len, heads);
+            var ids_buf: [512]usize = undefined;
+            var tail_buf: [16]u32 = undefined;
+            const ids_small = n_ids <= ids_buf.len;
+            const tail_small = c.ngram - 1 <= tail_buf.len;
+            const all_ids = if (ids_small) ids_buf[0..n_ids] else try o.host.alloc(usize, n_ids);
+            defer if (!ids_small) o.host.free(all_ids);
+            const tail = if (tail_small) tail_buf[0 .. c.ngram - 1] else try o.host.alloc(u32, c.ngram - 1);
+            defer if (!tail_small) o.host.free(tail);
             @memset(tail, @intCast(c.ple_eos));
             const kept = @min(tail.len, history.len);
             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+            const tmx = PleTm.on();
+            const t0 = if (tmx) PleTm.now() else 0;
             for (tokens, 0..) |token, r| {
                 try w.policy.step(tail, token, all_ids[r * heads ..][0..heads]);
             }
+            const t1 = if (tmx) PleTm.now() else 0;
             try o.model.weights.lookupNgramBatch(w.table, all_ids, width, out, o.problem);
+            if (tmx) PleTm.add(t1 - t0, PleTm.now() - t1, all_ids.len, width);
         }
         pub fn head(o: *Self, x: Tensor) !Tensor {
             if (o.skip_head) return x;
@@ -571,3 +594,30 @@ pub fn Ops(comptime G: type) type {
         }
     };
 }
+
+const PleTm = struct {
+    var a: i128 = 0;
+    var b: i128 = 0;
+    var n: u32 = 0;
+    var en: i8 = -1;
+    fn on() bool {
+        if (en < 0) en = if (std.c.getenv("TF_STAGE_TIMING") != null) 1 else 0;
+        return en == 1;
+    }
+    fn now() i128 {
+        var t: @import("sys").c.timespec = undefined;
+        _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.MONOTONIC, &t);
+        return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+    }
+    fn add(x: i128, y: i128, ids: usize, width: usize) void {
+        a += x;
+        b += y;
+        n += 1;
+        if (n == 256) {
+            std.debug.print("[ple] hash {d:.2} lookup {d:.2} us ({d} ids x {d})\n", .{ @as(f64, @floatFromInt(a)) / 256e3, @as(f64, @floatFromInt(b)) / 256e3, ids, width });
+            a = 0;
+            b = 0;
+            n = 0;
+        }
+    }
+};

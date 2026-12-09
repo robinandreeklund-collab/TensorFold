@@ -58,6 +58,17 @@ const P = struct {
     pub fn openDrafter(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, e: *Engine) !*Drafter {
         return Drafter.open(a, io, dir, e, C.kernels.qwen4_dflash2);
     }
+    pub const Vision = @import("qwen4_images.zig").Vision;
+    /// The tower's safetensors: TF_QWEN4_VISION_DIR, or `vision` under the checkpoint (FITQ files carry no tower rows the shared loader reads).
+    pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, width: usize, v: Api.VisionOpen) !*Vision {
+        const given = @import("sys").environment.rawText("TF_QWEN4_VISION_DIR");
+        const weights = if (given) |g| try a.dupe(u8, g) else try std.fs.path.join(a, &.{ dir, "vision" });
+        defer a.free(weights);
+        return Vision.open(a, io, &p.driver, p.storage.stream, dir, weights, width, .{ .image_tokens = v.image_tokens, .max_images = v.max_images });
+    }
+    pub fn offerVision(v: *Vision, o: Api.VisionOpen) Api.Vision {
+        return @import("cuda_vision_offer.zig").offer(@as(?*Vision, v), o).?;
+    }
     pub fn healthy(p: *const Self) bool {
         return p.context.healthy();
     }

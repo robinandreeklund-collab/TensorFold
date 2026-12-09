@@ -1,3 +1,7 @@
+#include "tf_pdl.cuh"
+#ifndef TF_MOE_W8_NO_DN_PREFETCH
+#define TF_MOE_W8_NO_DN_PREFETCH 1
+#endif
 // FITQ 1.0 routed experts: table builder, SiLU, scatter, split, and uniform-code grouped kernels (8 codes).
 #include "qwen35_inputs.cuh"
 #include "fitq_grouped.cuh"
@@ -12,7 +16,7 @@ using tf_fitq::MoePlan;
 using tf_fitq::MoeSide;
 
 // One block: builds gate_up and down segment tables plus tok and sidx rows from router plan items.
-extern "C" __global__ void __launch_bounds__(tf_fitq::MOE_TABLE_THREADS) tf_fitq_moe_table(MoePlan p, MoeSide gu, MoeSide dn) {
+extern "C" __global__ void __launch_bounds__(tf_fitq::MOE_TABLE_THREADS) tf_fitq_moe_table(MoePlan p, MoeSide gu, MoeSide dn) { TF_PDL_TOP();
     const int live = min(p.counts[0], p.nitems);
     int base_gu = 0, base_dn = 0;
     for (int i0 = 0; i0 < p.nitems; i0 += blockDim.x) {
@@ -41,7 +45,7 @@ extern "C" __global__ void __launch_bounds__(tf_fitq::MOE_TABLE_THREADS) tf_fitq
 }
 
 // bf16(silu(gate) * up) of sorted pair rows: gate = h[r][0, I), up = h[r][I, 2I).
-extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_act(const __nv_bfloat16* H, int ldh, int I, __nv_bfloat16* OUT, int ldo) {
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_act(const __nv_bfloat16* H, int ldh, int I, __nv_bfloat16* OUT, int ldo) { TF_PDL_TOP();
     const __nv_bfloat16* g = H + size_t(blockIdx.x) * ldh;
     __nv_bfloat16* o = OUT + size_t(blockIdx.x) * ldo;
     for (int c = threadIdx.x * 4; c < I; c += blockDim.x * 4) *reinterpret_cast<uint2*>(o + c) = tf_q35::mlp_act4(g, g + I, c);
@@ -49,7 +53,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_act(const __nv_bfl
 
 // Sorted pair bf16 row widened into its pair's fp32 row: y[members[r]] = h[r]; skipped experts untouched.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_out(const uint16_t* H, int ldh, int D, const int* members, const int* picks,
-                                                                  int experts, float* Y, int ldy) {
+                                                                  int experts, float* Y, int ldy) { TF_PDL_TOP();
     const int p = members[blockIdx.x];
     const int e = picks[p];
     if (e < 0 || e >= experts) return;
@@ -64,7 +68,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_out(const uint16_t
 
 // Mixed-code layer plan split by per-side expert code group (up to MIX_MAX groups per side).
 extern "C" __global__ void __launch_bounds__(1024) tf_fitq_moe_split(MoePlan p, const uint8_t* gu_of, int ngu, const uint8_t* dn_of,
-                                                                     int ndn, int* out_items, int* out_counts, int stride) {
+                                                                     int ndn, int* out_items, int* out_counts, int stride) { TF_PDL_TOP();
     const int live = min(p.counts[0], p.nitems);
     for (int sd = 0; sd < 2; ++sd) {
         const uint8_t* of = sd ? dn_of : gu_of;
@@ -106,17 +110,17 @@ extern "C" __global__ void __launch_bounds__(1024) tf_fitq_moe_split(MoePlan p, 
 #endif
 
 #define TF_FITQ_MOE_GX_P(NAME, DEC, LB, PIPE)                                                                          \
-    extern "C" __global__ void LB tf_fitq_moe_gu_##NAME(MoePlan p, MoeSide gu) {                                       \
+    extern "C" __global__ void LB tf_fitq_moe_gu_##NAME(MoePlan p, MoeSide gu) { TF_PDL_TOP();                                       \
         tf_fitq::gx_body<tf_fitq::DEC, false, 0, false, tf_fitq::GX_WARPS, tf_fitq::GF_ROWS, PIPE>(p, gu, nullptr, 0); \
     }                                                                                                                  \
-    extern "C" __global__ void LB tf_fitq_moe_dn_##NAME(MoePlan p, MoeSide dn, float* y, int ldy) {                    \
+    extern "C" __global__ void LB tf_fitq_moe_dn_##NAME(MoePlan p, MoeSide dn, float* y, int ldy) { TF_PDL_TOP();                    \
         tf_fitq::gx_body<tf_fitq::DEC, true, 0, false, tf_fitq::GX_WARPS, tf_fitq::GF_ROWS, PIPE>(p, dn, y, ldy);      \
     }                                                                                                                  \
-    extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_gu_##NAME##_f512(MoePlan p, MoeSide gu, tf_fitq::GxFeed f) {  \
+    extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_gu_##NAME##_f512(MoePlan p, MoeSide gu, tf_fitq::GxFeed f) { TF_PDL_TOP();  \
         tf_fitq::gx_body<tf_fitq::DEC, false, 512, false>(p, gu, nullptr, 0, f);                                       \
     }                                                                                                                  \
     extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_dn_##NAME##_f128(MoePlan p, MoeSide dn, float* y, int ldy,    \
-                                                                          tf_fitq::GxFeed f) {                         \
+                                                                          tf_fitq::GxFeed f) { TF_PDL_TOP();                         \
         tf_fitq::gx_body<tf_fitq::DEC, true, 128, false>(p, dn, y, ldy, f);                                            \
     }
 #define TF_FITQ_MOE_GX(NAME, DEC, LB) TF_FITQ_MOE_GX_P(NAME, DEC, LB, false)
@@ -130,10 +134,10 @@ TF_FITQ_MOE_GX(t6, Fq10T6Gx, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(plain8, T8, TF_FITQ_GX_LB)
 
 #define TF_FITQ_MOE_GXV_P(NAME, DEC, LB, PIPE)                                                                         \
-    extern "C" __global__ void LB tf_fitq_moe_guv_##NAME(MoePlan p, MoeSide gu) {                                      \
+    extern "C" __global__ void LB tf_fitq_moe_guv_##NAME(MoePlan p, MoeSide gu) { TF_PDL_TOP();                                      \
         tf_fitq::gx_vbody<tf_fitq::DEC, false, tf_fitq::GX_WARPS, PIPE>(p, gu, nullptr, 0);                            \
     }                                                                                                                  \
-    extern "C" __global__ void LB tf_fitq_moe_dnv_##NAME(MoePlan p, MoeSide dn, float* y, int ldy) {                   \
+    extern "C" __global__ void LB tf_fitq_moe_dnv_##NAME(MoePlan p, MoeSide dn, float* y, int ldy) { TF_PDL_TOP();                   \
         tf_fitq::gx_vbody<tf_fitq::DEC, true, tf_fitq::GX_WARPS, PIPE>(p, dn, y, ldy);                                 \
     }
 #define TF_FITQ_MOE_GXV(NAME, DEC, LB) TF_FITQ_MOE_GXV_P(NAME, DEC, LB, false)
@@ -147,17 +151,17 @@ TF_FITQ_MOE_GXV_P(t6, Fq10T6Gx, __launch_bounds__(32 * tf_fitq::GX_WARPS, 2), tr
 TF_FITQ_MOE_GXV(plain8, T8, TF_FITQ_GX_LB)
 
 // Plain8 verify instances with two k-tiles in flight per warp.
-extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_guvp_plain8(MoePlan p, MoeSide gu) {
+extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_guvp_plain8(MoePlan p, MoeSide gu) { TF_PDL_TOP();
     tf_fitq::gx_vbody<tf_fitq::T8, false, tf_fitq::GX_WARPS, true>(p, gu, nullptr, 0);
 }
-extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_dnvp_plain8(MoePlan p, MoeSide dn, float* y, int ldy) {
+extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_dnvp_plain8(MoePlan p, MoeSide dn, float* y, int ldy) { TF_PDL_TOP();
     tf_fitq::gx_vbody<tf_fitq::T8, true, tf_fitq::GX_WARPS, true>(p, dn, y, ldy);
 }
 
 // 8-warp 1-row fed gate_up for split-trellis codes (t3p5..t6) and 8-warp unfed gate_up for t3.
 #define TF_FITQ_MOE_GX8(NAME, DEC)                                                                                     \
     extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WIDE_WARPS)                                          \
-        tf_fitq_moe_gu8_##NAME##_f512(MoePlan p, MoeSide gu, tf_fitq::GxFeed f) {                                      \
+        tf_fitq_moe_gu8_##NAME##_f512(MoePlan p, MoeSide gu, tf_fitq::GxFeed f) { TF_PDL_TOP();                                      \
         tf_fitq::gx_body<tf_fitq::DEC, false, 512, false, tf_fitq::GX_WIDE_WARPS, 1>(p, gu, nullptr, 0, f);            \
     }
 TF_FITQ_MOE_GX8(t3p5, Fq10T3p5Gx)
@@ -165,12 +169,12 @@ TF_FITQ_MOE_GX8(t4, Fq10T4Gx)
 TF_FITQ_MOE_GX8(t5, Fq10T5Gx)
 TF_FITQ_MOE_GX8(t6, Fq10T6Gx)
 
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WIDE_WARPS, 2) tf_fitq_moe_gu8_t3(MoePlan p, MoeSide gu) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WIDE_WARPS, 2) tf_fitq_moe_gu8_t3(MoePlan p, MoeSide gu) { TF_PDL_TOP();
     tf_fitq::gx_body<tf_fitq::SyAvT3, false, 0, false, tf_fitq::GX_WIDE_WARPS>(p, gu, nullptr, 0);
 }
 
 // Parallel multi-CTA uniform-code prefill table builder (grid=18, block=256): 16 CTAs fill tok/sidx, 2 CTAs build gu/dn segs + live_out[2].
-extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_table_uni(MoePlan p, MoeSide gu, MoeSide dn, int* live_out) {
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_table_uni(MoePlan p, MoeSide gu, MoeSide dn, int* live_out) { TF_PDL_TOP();
     using namespace tf_fitq;
     const int live = min(p.counts[0], p.nitems);
     const int b = blockIdx.x;
@@ -496,10 +500,15 @@ __device__ __forceinline__ uint4 w6_ldg_cs4(const uint4* p) {
     return v;
 }
 
-template <class Dec>
+// Work between the first weight tile's load and its use (on: replaces the ready flag wait; x may then be in SMEM)
+struct W6NoHook {
+    static constexpr bool on = false;
+    __device__ void operator()() const {}
+};
+template <class Dec, int NW = 4, class Hook = W6NoHook>
 __device__ __forceinline__ void w6_burst_kloop_4w(
     const void* wptr, int blk, int kt_tot, int k0, int k1,
-    const int8_t* xrow, const unsigned* ready_ptr, int w, int lane, int4* sm) {
+    const int8_t* xrow, const unsigned* ready_ptr, int w, int lane, int4* sm, const Hook& hook = Hook{}) {
     using namespace tf_fitq;
     constexpr int W = Dec::WORDS, WCH = W / 4;
     constexpr bool USE_U4 = dec_fq10_u4<Dec>();
@@ -516,7 +525,10 @@ __device__ __forceinline__ void w6_burst_kloop_4w(
             wd[4 * c] = v.x; wd[4 * c + 1] = v.y; wd[4 * c + 2] = v.z; wd[4 * c + 3] = v.w;
         }
     }
-    if (ready_ptr) {
+    if constexpr (Hook::on) {
+        hook();
+        __syncthreads();
+    } else if (ready_ptr) {
         if (threadIdx.x == 0) {
             while (w6_ld_acq_u32(ready_ptr) == 0u) {}
         }
@@ -540,9 +552,12 @@ __device__ __forceinline__ void w6_burst_kloop_4w(
 
     if (k0 + w < k1) {
 #pragma unroll 1
-        for (int kt = k0 + w; kt < k1; kt += 4) {
-            const uint4 b = x_act ? __ldg(reinterpret_cast<const uint4*>(xrow + 16 * t + kt * KSPAN))
-                                  : make_uint4(0u, 0u, 0u, 0u);
+        for (int kt = k0 + w; kt < k1; kt += NW) {
+            uint4 b = make_uint4(0u, 0u, 0u, 0u);
+            if (x_act) {
+                if constexpr (Hook::on) b = *reinterpret_cast<const uint4*>(xrow + 16 * t + kt * KSPAN);
+                else b = __ldg(reinterpret_cast<const uint4*>(xrow + 16 * t + kt * KSPAN));
+            }
             if constexpr (USE_U4) {
                 u4_fq10_tile_x<Dec>(acc, accs, wd, u4l, b);
             } else {
@@ -555,8 +570,8 @@ __device__ __forceinline__ void w6_burst_kloop_4w(
                         mma_u8(acc[j], a4, f ? b.z : b.x, f ? b.w : b.y);
                     }
             }
-            if (kt + 4 < k1) {
-                const uint4* wp = base + size_t(kt + 4) * WCH * 32;
+            if (kt + NW < k1) {
+                const uint4* wp = base + size_t(kt + NW) * WCH * 32;
 #pragma unroll
                 for (int c = 0; c < WCH; ++c) {
                     const uint4 v = w6_ldg_cs4(wp + c * 32);
@@ -590,19 +605,34 @@ __device__ __forceinline__ void w6_burst_kloop_4w(
     }
 }
 
+template <int NW = 4, class Hook = W6NoHook>
 __device__ __forceinline__ void w6_burst_switch_4w(
     int code, const void* wptr, int blk, int kt_tot, int k0, int k1,
-    const int8_t* xrow, const unsigned* ready_ptr, int w, int lane, int4* sm) {
+    const int8_t* xrow, const unsigned* ready_ptr, int w, int lane, int4* sm, const Hook& hook = Hook{}) {
     using namespace tf_fitq;
     switch (code) {
-        case 0: w6_burst_kloop_4w<SyAv4f4>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 1: w6_burst_kloop_4w<SyAvT2p5>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 2: w6_burst_kloop_4w<SyAvT3>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 3: w6_burst_kloop_4w<Fq10T3p5Gx>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 4: w6_burst_kloop_4w<Fq10T4Gx>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 5: w6_burst_kloop_4w<Fq10T5Gx>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
-        case 6: w6_burst_kloop_4w<Fq10T6Gx>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm); break;
+        case 0: w6_burst_kloop_4w<SyAv4f4, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 1: w6_burst_kloop_4w<SyAvT2p5, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 2: w6_burst_kloop_4w<SyAvT3, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 3: w6_burst_kloop_4w<Fq10T3p5Gx, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 4: w6_burst_kloop_4w<Fq10T4Gx, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 5: w6_burst_kloop_4w<Fq10T5Gx, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
+        case 6: w6_burst_kloop_4w<Fq10T6Gx, NW, Hook>(wptr, blk, kt_tot, k0, k1, xrow, ready_ptr, w, lane, sm, hook); break;
         default: break;
+    }
+}
+
+__device__ __forceinline__ int w6_words(int code) {
+    using namespace tf_fitq;
+    switch (code) {
+        case 0: return SyAv4f4::WORDS;
+        case 1: return SyAvT2p5::WORDS;
+        case 2: return SyAvT3::WORDS;
+        case 3: return Fq10T3p5Gx::WORDS;
+        case 4: return Fq10T4Gx::WORDS;
+        case 5: return Fq10T5Gx::WORDS;
+        case 6: return Fq10T6Gx::WORDS;
+        default: return 0;
     }
 }
 
@@ -635,7 +665,7 @@ __device__ __forceinline__ int w6_scan256_excl(int v, int* wsum, int* tot_out) {
 
 // Fused M=1 gate_up: inline rot_2048_8 + u1_w8p1_gu (eliminates rot_2048_8 launch; codes t2..t6).
 extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_gu_r2048(
-    MoePlan p, MoeSide gu, MoeMix mx, const uint16_t* x_in, const uint32_t* isign, int topk, int single_code) {
+    MoePlan p, MoeSide gu, MoeMix mx, const uint16_t* x_in, const uint32_t* isign, int topk, int single_code) { TF_PDL_TOP();
     __shared__ float sm_f[2048];
     __shared__ int8_t fx[2048];
     __shared__ float famax;
@@ -668,7 +698,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_gu_r2048(
 // Fused M=1 down (kt=8, I=512, rot_in=256): w<2 SiLU*mul+rot256 overlapped with w>=2 cp.async weight prefetch, 0 spills sm_80/86.
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_moe_u1_dn_kt8_act_r256(
     MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx,
-    const uint16_t* hgu, int ldh, const uint32_t* isign, int sstride, int topk, int single_code) {
+    const uint16_t* hgu, int ldh, const uint32_t* isign, int sstride, int topk, int single_code) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ uint4 w_smem[6 * 12 * 32];  // 36864 B (reused as sm[8*128] after loads; total 37408 B -> occ=2 sm_86/80)
     __shared__ int8_t fx[512];
@@ -744,7 +774,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_moe_u1_dn_kt8_act_r
 // splitting any router item with cnt > 16 into contiguous <= 16-token segments.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_tables_t16(
     MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
-    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) { TF_PDL_TOP();
     using namespace tf_fitq;
     const int live = min(p.counts[0], p.nitems);
     const int b = blockIdx.x;
@@ -798,7 +828,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_tables_t16(
 // Single-CTA self-plan + TOK=16 segs/codes builder (grid=1, block=256) for M=2..12 where plansItself is true.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_t16(
     MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
-    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ int mem[GX_PAIRS];
     __shared__ int tmp[6 * GX_PAIRS];
@@ -834,7 +864,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_t16(
 
 // Unified multi-code (t2..t6) TOK=16 STAGES=3 MoE kernels (21648 B SMEM -> occ=6 sm_80 / occ=4 sm_86, 0 spills).
 extern "C" __global__ void __launch_bounds__(128, 6) tf_fitq_moe_pre4_t16_rf(
-    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) {
+    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) { TF_PDL_TOP();
     const int nseg = *live, si = int(blockIdx.x) / per_u;
     if (si >= nseg) return;
     const int nth = min(16, segs[si].ntok);
@@ -853,7 +883,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) tf_fitq_moe_pre4_t16_rf(
 
 extern "C" __global__ void __launch_bounds__(128, 6) tf_fitq_moe_pre4_t16_out(
     const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u,
-    float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) {
+    float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { TF_PDL_TOP();
     const int nseg = *live, si = int(blockIdx.x) / per_u;
     if (si >= nseg) return;
     const int nth = min(16, segs[si].ntok);
@@ -872,7 +902,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) tf_fitq_moe_pre4_t16_out(
 
 // Direct 1-CTA/unit t6 gate_up for small M (2..12) where avg tokens/expert ~ 1..2 (beats both persistent gu_t6 and pre4_t16_rf).
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_gu_dir_t6(
-    const tf_fitq::Seg* __restrict__ segs, const int* __restrict__ live, int per_u) {
+    const tf_fitq::Seg* __restrict__ segs, const int* __restrict__ live, int per_u) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ int red[4 * 8 * RSTR];
     const int nseg = *live, si = int(blockIdx.x) / per_u;
@@ -906,7 +936,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_2phase_128(
     MoePlan p, MoeSide gu, MoeSide dn, float* __restrict__ y, int ldy,
     MoeMix gu_mx, MoeMix dn_mx, const uint16_t* __restrict__ x_in,
     const uint32_t* __restrict__ gu_isign, const uint32_t* __restrict__ dn_isign, int dn_sstride,
-    int topk, int gu_sc, int dn_sc) {
+    int topk, int gu_sc, int dn_sc) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ float sm_f[2048];
     __shared__ float r_mx[4];
@@ -936,6 +966,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_2phase_128(
 
     const int e = p.picks[pair];
     if (e >= 0 && e < p.experts) {
+        {   // the down tile streams from DRAM into L2 while the gate/up phase runs
+            const int dcode = dn_sc >= 0 ? dn_sc : int(dn_mx.code[dn_mx.of[e]]);
+            const size_t bytes = size_t(dn.kt) * size_t(w6_words(dcode)) * 128;
+            const char* db = reinterpret_cast<const char*>(dn.w[e].w) + size_t(dn_blk) * bytes;
+            for (size_t l = size_t(tid); (l << 7) < bytes; l += blockDim.x) asm volatile("prefetch.global.L2 [%0];" ::"l"(db + (l << 7)));
+        }
         {
             const unsigned* rptr = (bid == 0) ? nullptr : rot_rdy;
             const MoeW mw = gu.w[e];
@@ -1040,11 +1076,323 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_2phase_128(
     }
 }
 
+// The same pipeline at 8 warps a CTA (one CTA an SM): half the sequential k-tile round trips a warp (170-SM cards).
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_2phase_128w8(
+    MoePlan p, MoeSide gu, MoeSide dn, float* __restrict__ y, int ldy,
+    MoeMix gu_mx, MoeMix dn_mx, const uint16_t* __restrict__ x_in,
+    const uint32_t* __restrict__ gu_isign, const uint32_t* __restrict__ dn_isign, int dn_sstride,
+    int topk, int gu_sc, int dn_sc) { TF_PDL_TOP();
+    using namespace tf_fitq;
+    __shared__ float sm_f[2048];
+    __shared__ float r_mx[4];
+    __shared__ int r_sum[4];
+    __shared__ unsigned s_done;
+    __shared__ int s_do_act;
+    int4* sm_red = reinterpret_cast<int4*>(sm_f);
+    const int tid = int(threadIdx.x), w = tid >> 5, lane = tid & 31;
+    const int bid = int(blockIdx.x);
+    const int pair = bid >> 4, loc = bid & 15;
+    const int gu_blk = loc >> 1, gu_sp = loc & 1, gu_unit = bid >> 1, dn_blk = loc;
+
+    unsigned* cnt_gu = gu.cnt;           // 0..63
+    unsigned* rot_rdy = gu.cnt + 128;    // 128B-padded cache-line sync slots (< ks_slots=1024)
+    unsigned* k_done_exp = gu.cnt + 160;
+    unsigned* exp_gu_dn = gu.cnt + 256;
+    unsigned* dn_rdy = gu.cnt + 512;
+    unsigned* exp_dn_dn = gu.cnt + 768;
+
+    if (bid == 0) {
+        mix10::u1_init_pairs(p, topk);
+        if (tid < 128) w5_rot2048_4w(x_in, gu_isign, sm_f, const_cast<int8_t*>(gu.xq),
+                      const_cast<float*>(gu.xamax), const_cast<int*>(gu.xsum), r_mx, r_sum);
+        __syncthreads();
+        if (tid == 0) w6_st_rel_u32(rot_rdy, 1u);
+    }
+
+    const int e = p.picks[pair];
+    if (e >= 0 && e < p.experts) {
+        if (!TF_MOE_W8_NO_DN_PREFETCH) {   // the down tile streams from DRAM into L2 while the gate/up phase runs
+            const int dcode = dn_sc >= 0 ? dn_sc : int(dn_mx.code[dn_mx.of[e]]);
+            const size_t bytes = size_t(dn.kt) * size_t(w6_words(dcode)) * 128;
+            const char* db = reinterpret_cast<const char*>(dn.w[e].w) + size_t(dn_blk) * bytes;
+            for (size_t l = size_t(tid); (l << 7) < bytes; l += blockDim.x) asm volatile("prefetch.global.L2 [%0];" ::"l"(db + (l << 7)));
+        }
+        {
+            const unsigned* rptr = (bid == 0) ? nullptr : rot_rdy;
+            const MoeW mw = gu.w[e];
+            const int k_per = gu.kt >> 1, k0 = gu_sp * k_per, k1 = gu_sp ? gu.kt : k_per;
+            const int code = gu_sc >= 0 ? gu_sc : int(gu_mx.code[gu_mx.of[e]]);
+            w6_burst_switch_4w<8>(code, mw.w, gu_blk, gu.kt, k0, k1, gu.xq, rptr, w, lane, sm_red);
+            if (tid == 0) s_do_act = 0;
+            __syncthreads();
+            if (w == 0) {
+                int4 v = sm_red[lane];
+#pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    const int4 q = sm_red[k * 32 + lane];
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                }
+                int* sl = gu.acc + size_t(gu_unit * 2 + gu_sp) * 128;
+                w7_st_cg4(sl + 4 * lane, v);
+                __threadfence();
+                __syncwarp();
+                if (lane == 0) s_done = w7_atom_acqrel_u32(cnt_gu + gu_unit, 1u);
+                __syncwarp();
+                if (s_done == 1u) {
+                    if (lane == 0) cnt_gu[gu_unit] = 0u;
+                    const int4 q = w7_ld_cg4(gu.acc + size_t(gu_unit * 2 + (1 - gu_sp)) * 128 + 4 * lane);
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                    const int row0 = gu_blk * 128 + 4 * lane;
+                    const uint2 sv = row0 < gu.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
+                    const float cx = fmul(mw.c, i2f(*gu.xsum)), mg = fmul(*gu.xamax, mw.g);
+                    float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
+                                  epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
+                    fwht_out(z, lane, mw.bo);
+                    if (row0 < gu.n) {
+                        if (mw.osign) {
+                            const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
+#pragma unroll
+                            for (int q2 = 0; q2 < 4; ++q2) z[q2] = fneg_if(z[q2], (sb >> q2) & 1u);
+                        }
+                        *reinterpret_cast<uint2*>(gu.out + size_t(pair) * gu.ldo + row0) =
+                            make_uint2(uint32_t(f2bf_bits(z[0])) | (uint32_t(f2bf_bits(z[1])) << 16),
+                                       uint32_t(f2bf_bits(z[2])) | (uint32_t(f2bf_bits(z[3])) << 16));
+                    }
+                    __threadfence();
+                    __syncwarp();
+                    if (lane == 0 && w7_atom_acqrel_u32(exp_gu_dn + pair * 32, 1u) == 7u) s_do_act = 1;
+                }
+            }
+            __syncthreads();
+            if (s_do_act) {
+                if (tid < 64) {
+                    const uint32_t* sg = dn_isign ? (dn_isign + size_t(e) * dn_sstride) : nullptr;
+                    w5_act_rot256_2w(gu.out + size_t(pair) * gu.ldo, sg,
+                                     const_cast<int8_t*>(dn.xq) + size_t(pair) * dn.ldx,
+                                     const_cast<float*>(dn.xamax) + pair, const_cast<int*>(dn.xsum) + pair, r_mx, r_sum);
+                }
+                __syncthreads();
+                if (tid == 0) w6_st_rel_u32(dn_rdy + pair * 32, 1u);
+            }
+        }
+        {
+            const unsigned* rptr = s_do_act ? nullptr : (dn_rdy + pair * 32);
+            const MoeW mw = dn.w[e];
+            const int8_t* xrow = dn.xq + size_t(pair) * dn.ldx;
+            const int code = dn_sc >= 0 ? dn_sc : int(dn_mx.code[dn_mx.of[e]]);
+            w6_burst_switch_4w<8>(code, mw.w, dn_blk, dn.kt, 0, dn.kt, xrow, rptr, w, lane, sm_red);
+            __syncthreads();
+            if (w == 0) {
+                int4 v = sm_red[lane];
+#pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    const int4 q = sm_red[k * 32 + lane];
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                }
+                const int row0 = dn_blk * 128 + 4 * lane;
+                const uint2 sv = row0 < dn.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
+                const float cx = fmul(mw.c, i2f(dn.xsum[pair])), mg = fmul(dn.xamax[pair], mw.g);
+                float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
+                              epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
+                fwht_out(z, lane, mw.bo);
+                if (row0 < dn.n) {
+                    if (mw.osign) {
+                        const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
+#pragma unroll
+                        for (int q2 = 0; q2 < 4; ++q2) z[q2] = fneg_if(z[q2], (sb >> q2) & 1u);
+                    }
+                    *reinterpret_cast<uint4*>(y + size_t(pair) * ldy + row0) =
+                        make_uint4(f2u(bf2f_bits(f2bf_bits(z[0]))), f2u(bf2f_bits(f2bf_bits(z[1]))),
+                                   f2u(bf2f_bits(f2bf_bits(z[2]))), f2u(bf2f_bits(f2bf_bits(z[3]))));
+                }
+            }
+        }
+    }
+    if (tid == 0) {
+        if (w7_atom_acqrel_u32(exp_dn_dn + pair * 32, 1u) == 15u) {
+            exp_dn_dn[pair * 32] = 0u;
+            exp_gu_dn[pair * 32] = 0u;
+            dn_rdy[pair * 32] = 0u;
+            if (w7_atom_acqrel_u32(k_done_exp, 1u) + 1u == unsigned(topk)) {
+                rot_rdy[0] = 0u;
+                k_done_exp[0] = 0u;
+            }
+        }
+    }
+}
+
+struct W6RotHook {
+    static constexpr bool on = true;
+    const uint16_t* x;
+    const uint32_t* sg;
+    float* smf;
+    int8_t* xq;
+    float* xa;
+    int* xs;
+    float* rmx;
+    int* rsum;
+    int8_t* gxq;
+    float* gxa;
+    int* gxs;
+    bool pub;
+    __device__ void operator()() const {
+        if (threadIdx.x < 128) w5_rot2048_4w(x, sg, smf, xq, xa, xs, rmx, rsum);
+        __syncthreads();
+        if (pub) {
+            if (threadIdx.x < 128) reinterpret_cast<uint4*>(gxq)[threadIdx.x] = reinterpret_cast<const uint4*>(xq)[threadIdx.x];
+            if (threadIdx.x == 0) { *gxa = *xa; *gxs = *xs; }
+        }
+    }
+};
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_2phase_128w8_lr(
+    MoePlan p, MoeSide gu, MoeSide dn, float* __restrict__ y, int ldy,
+    MoeMix gu_mx, MoeMix dn_mx, const uint16_t* __restrict__ x_in,
+    const uint32_t* __restrict__ gu_isign, const uint32_t* __restrict__ dn_isign, int dn_sstride,
+    int topk, int gu_sc, int dn_sc) { TF_PDL_TOP();
+    using namespace tf_fitq;
+    __shared__ float sm_f[2048];
+    __shared__ float r_mx[4];
+    __shared__ int r_sum[4];
+    __shared__ unsigned s_done;
+    __shared__ int s_do_act;
+    __shared__ __align__(16) int8_t s_xq[2048];
+    __shared__ float s_xa;
+    __shared__ int s_xs;
+    int4* sm_red = reinterpret_cast<int4*>(sm_f);
+    const int tid = int(threadIdx.x), w = tid >> 5, lane = tid & 31;
+    const int bid = int(blockIdx.x);
+    const int pair = bid >> 4, loc = bid & 15;
+    const int gu_blk = loc >> 1, gu_sp = loc & 1, gu_unit = bid >> 1, dn_blk = loc;
+
+    unsigned* cnt_gu = gu.cnt;           // 0..63
+    unsigned* rot_rdy = gu.cnt + 128;    // 128B-padded cache-line sync slots (< ks_slots=1024)
+    unsigned* k_done_exp = gu.cnt + 160;
+    unsigned* exp_gu_dn = gu.cnt + 256;
+    unsigned* dn_rdy = gu.cnt + 512;
+    unsigned* exp_dn_dn = gu.cnt + 768;
+
+    if (bid == 0) mix10::u1_init_pairs(p, topk);
+
+
+    const int e = p.picks[pair];
+    if (e >= 0 && e < p.experts) {
+        if (!TF_MOE_W8_NO_DN_PREFETCH) {   // the down tile streams from DRAM into L2 while the gate/up phase runs
+            const int dcode = dn_sc >= 0 ? dn_sc : int(dn_mx.code[dn_mx.of[e]]);
+            const size_t bytes = size_t(dn.kt) * size_t(w6_words(dcode)) * 128;
+            const char* db = reinterpret_cast<const char*>(dn.w[e].w) + size_t(dn_blk) * bytes;
+            for (size_t l = size_t(tid); (l << 7) < bytes; l += blockDim.x) asm volatile("prefetch.global.L2 [%0];" ::"l"(db + (l << 7)));
+        }
+        {
+            const MoeW mw = gu.w[e];
+            const int k_per = gu.kt >> 1, k0 = gu_sp * k_per, k1 = gu_sp ? gu.kt : k_per;
+            const int code = gu_sc >= 0 ? gu_sc : int(gu_mx.code[gu_mx.of[e]]);
+            // every CTA rotates x itself while its first weight tile loads (rot_2048 op for op: the same bits); CTA 0
+            // also stores it for any later reader
+            const W6RotHook hook{x_in, gu_isign, sm_f, s_xq, &s_xa, &s_xs, r_mx, r_sum, const_cast<int8_t*>(gu.xq),
+                                 const_cast<float*>(gu.xamax), const_cast<int*>(gu.xsum), bid == 0};
+            w6_burst_switch_4w<8, W6RotHook>(code, mw.w, gu_blk, gu.kt, k0, k1, s_xq, nullptr, w, lane, sm_red, hook);            if (tid == 0) s_do_act = 0;
+            __syncthreads();
+            if (w == 0) {
+                int4 v = sm_red[lane];
+#pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    const int4 q = sm_red[k * 32 + lane];
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                }
+                int* sl = gu.acc + size_t(gu_unit * 2 + gu_sp) * 128;
+                w7_st_cg4(sl + 4 * lane, v);
+                __threadfence();
+                __syncwarp();
+                if (lane == 0) s_done = w7_atom_acqrel_u32(cnt_gu + gu_unit, 1u);
+                __syncwarp();
+                if (s_done == 1u) {
+                    if (lane == 0) cnt_gu[gu_unit] = 0u;
+                    const int4 q = w7_ld_cg4(gu.acc + size_t(gu_unit * 2 + (1 - gu_sp)) * 128 + 4 * lane);
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                    const int row0 = gu_blk * 128 + 4 * lane;
+                    const uint2 sv = row0 < gu.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
+                    const float cx = fmul(mw.c, i2f(s_xs)), mg = fmul(s_xa, mw.g);
+                    float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
+                                  epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
+                    fwht_out(z, lane, mw.bo);
+                    if (row0 < gu.n) {
+                        if (mw.osign) {
+                            const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
+#pragma unroll
+                            for (int q2 = 0; q2 < 4; ++q2) z[q2] = fneg_if(z[q2], (sb >> q2) & 1u);
+                        }
+                        *reinterpret_cast<uint2*>(gu.out + size_t(pair) * gu.ldo + row0) =
+                            make_uint2(uint32_t(f2bf_bits(z[0])) | (uint32_t(f2bf_bits(z[1])) << 16),
+                                       uint32_t(f2bf_bits(z[2])) | (uint32_t(f2bf_bits(z[3])) << 16));
+                    }
+                    __threadfence();
+                    __syncwarp();
+                    if (lane == 0 && w7_atom_acqrel_u32(exp_gu_dn + pair * 32, 1u) == 7u) s_do_act = 1;
+                }
+            }
+            __syncthreads();
+            if (s_do_act) {
+                if (tid < 64) {
+                    const uint32_t* sg = dn_isign ? (dn_isign + size_t(e) * dn_sstride) : nullptr;
+                    w5_act_rot256_2w(gu.out + size_t(pair) * gu.ldo, sg,
+                                     const_cast<int8_t*>(dn.xq) + size_t(pair) * dn.ldx,
+                                     const_cast<float*>(dn.xamax) + pair, const_cast<int*>(dn.xsum) + pair, r_mx, r_sum);
+                }
+                __syncthreads();
+                if (tid == 0) w6_st_rel_u32(dn_rdy + pair * 32, 1u);
+            }
+        }
+        {
+            const unsigned* rptr = s_do_act ? nullptr : (dn_rdy + pair * 32);
+            const MoeW mw = dn.w[e];
+            const int8_t* xrow = dn.xq + size_t(pair) * dn.ldx;
+            const int code = dn_sc >= 0 ? dn_sc : int(dn_mx.code[dn_mx.of[e]]);
+            w6_burst_switch_4w<8>(code, mw.w, dn_blk, dn.kt, 0, dn.kt, xrow, rptr, w, lane, sm_red);
+            __syncthreads();
+            if (w == 0) {
+                int4 v = sm_red[lane];
+#pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    const int4 q = sm_red[k * 32 + lane];
+                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                }
+                const int row0 = dn_blk * 128 + 4 * lane;
+                const uint2 sv = row0 < dn.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
+                const float cx = fmul(mw.c, i2f(dn.xsum[pair])), mg = fmul(dn.xamax[pair], mw.g);
+                float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
+                              epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
+                fwht_out(z, lane, mw.bo);
+                if (row0 < dn.n) {
+                    if (mw.osign) {
+                        const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
+#pragma unroll
+                        for (int q2 = 0; q2 < 4; ++q2) z[q2] = fneg_if(z[q2], (sb >> q2) & 1u);
+                    }
+                    *reinterpret_cast<uint4*>(y + size_t(pair) * ldy + row0) =
+                        make_uint4(f2u(bf2f_bits(f2bf_bits(z[0]))), f2u(bf2f_bits(f2bf_bits(z[1]))),
+                                   f2u(bf2f_bits(f2bf_bits(z[2]))), f2u(bf2f_bits(f2bf_bits(z[3]))));
+                }
+            }
+        }
+    }
+    if (tid == 0) {
+        if (w7_atom_acqrel_u32(exp_dn_dn + pair * 32, 1u) == 15u) {
+            exp_dn_dn[pair * 32] = 0u;
+            exp_gu_dn[pair * 32] = 0u;
+            dn_rdy[pair * 32] = 0u;
+            if (w7_atom_acqrel_u32(k_done_exp, 1u) + 1u == unsigned(topk)) {
+                rot_rdy[0] = 0u;
+                k_done_exp[0] = 0u;
+            }
+        }
+    }
+}
+
 // Fast O(P + E) 1-CTA self-plan + TOK=16 segs/codes builder for experts <= 256:
 // single picks read via s_picks[1024], single fused packed prefix scan, power-of-2 shift for slots.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_t16_fast(
     MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
-    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ int s_cnt[256];
     __shared__ int s_run[256];
@@ -1137,7 +1485,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_t16_fast(
 extern "C" __global__ void __launch_bounds__(64, 8) tf_fitq_moe_act_r256_fast(
     const __nv_bfloat16* __restrict__ H, int ldh,
     const uint32_t* __restrict__ signs, const int* __restrict__ sidx, int sstride,
-    int8_t* __restrict__ xq, int ldx, float* __restrict__ amax_out, int* __restrict__ sum_out) {
+    int8_t* __restrict__ xq, int ldx, float* __restrict__ amax_out, int* __restrict__ sum_out) { TF_PDL_TOP();
     using namespace tf_fitq;
     __shared__ float r_mx[2];
     __shared__ int r_sum[2];
@@ -1213,7 +1561,7 @@ extern "C" __global__ void __launch_bounds__(64, 8) tf_fitq_moe_act_r256_fast(
 
 // High-occupancy (128 regs -> occ=4 sm_80 / occ=3 sm_86, 0 spills) mixed-code t2..t6 TOK=64 prefill MoE kernels.
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_rf(
-    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) {
+    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) { TF_PDL_TOP();
     const int nseg = *live, si = int(blockIdx.x) / per_u;
     if (si >= nseg) return;
     const int nth = min(64, segs[si].ntok);
@@ -1232,7 +1580,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_out(
     const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u,
-    float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) {
+    float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { TF_PDL_TOP();
     const int nseg = *live, si = int(blockIdx.x) / per_u;
     if (si >= nseg) return;
     const int nth = min(64, segs[si].ntok);
@@ -1248,3 +1596,5 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_
         default: break;
     }
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

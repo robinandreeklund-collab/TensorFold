@@ -59,6 +59,20 @@ pub const Plan = struct {
     }
 };
 
+/// `starts` with the newest user message's start too (`rewind`), kept beside every other start: the state there is
+/// the next turn's prefix (its history ends where this turn's user message began), so a short chat turn resumes there
+/// instead of at the system cut. Starts nearer than 8 tokens already serve; TF_REWIND_CUT=1 turns it on.
+pub fn withRewind(a: Allocator, starts: []const u32, rewind: u32, len: usize) ![]const u32 {
+    if (rewind == 0 or rewind >= len) return starts;
+    const on = if (std.c.getenv("TF_REWIND_CUT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!on) return starts; // opt-in: one more kept state a turn (RAM), measured 0.184 -> 0.178 s median ttft
+    for (starts) |s| if (@max(s, rewind) - @min(s, rewind) < 8) return starts;
+    var out: std.ArrayList(u32) = .empty;
+    try out.appendSlice(a, starts);
+    try out.append(a, rewind);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    return out.items;
+}
 /// `starts` with `cut` too: a state kept just before a conversation's own text reads only shared tokens.
 pub fn withCut(a: Allocator, starts: []const u32, cut: u32, len: usize, min_chunk: u32) ![]const u32 {
     if (cut == 0 or cut >= len) return starts;

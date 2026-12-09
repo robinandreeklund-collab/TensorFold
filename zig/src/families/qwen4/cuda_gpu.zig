@@ -18,6 +18,7 @@ pub fn Gpu(comptime C: type) type {
     const PendingHcUp = struct { w: Model.Matrix, low: Tensor, dst: Tensor };
     const PendingHcMix = struct { w: Model.Matrix, low: Tensor, normed: Tensor, mix_out: Tensor };
     const PendingHcInj = struct { src: Tensor, dst: Tensor };
+    const PendingFqDown = struct { w: Model.Matrix, x: Tensor, y: Tensor, low: ?Tensor = null };
     const PendingMoeMix = struct { y_f32_ptr: u64, shared_gate: Tensor, shared_out: Tensor, weights: Tensor, expert_out: Tensor, out: Tensor };
     comptime {
         std.debug.assert(@sizeOf(Bf16Part) == 32 and @sizeOf(Bf16Multi) == 136);
@@ -53,6 +54,7 @@ pub fn Gpu(comptime C: type) type {
         bf16_gemv_m4_cta128_fn: ?C.Function = null,
         bf16_small_n_fn: ?C.Function = null,
         bf16_small_n_col_fn: ?C.Function = null,
+        stage_copy_fn: ?C.Function = null, // qwen4_stage_copy (decode inputs from mapped host memory)
         bf16_small_n_sk_fn: ?C.Function = null,
         bf16_tc_16x16_fn: ?C.Function = null,
         bf16_tc_16x32_fn: ?C.Function = null,
@@ -85,6 +87,7 @@ pub fn Gpu(comptime C: type) type {
         pending_hc_up: ?PendingHcUp = null,
         pending_hc_mix: ?PendingHcMix = null,
         pending_hc_inj: ?PendingHcInj = null,
+        pending_fq_down: ?PendingFqDown = null, // FITQ hc.down (and its activation) awaiting hc.up: one fused launch
         pending_moe_mix: ?PendingMoeMix = null,
         lt_tried: bool = false,
         lt_lib: if (has_cublaslt) ?*C.cublaslt.Library else void = if (has_cublaslt) null else {},
@@ -100,6 +103,9 @@ pub fn Gpu(comptime C: type) type {
         attention: ?Attention = null,
         lexical: ?Ple = null,
         rope: ?C.DeviceBuffer = null,
+        /// The engine's image-position blocks, one per stream slot (`media_stride` i32s each); 0 before the engine sets it.
+        media_base: u64 = 0,
+        media_stride: usize = 0,
         tap_mod: ?C.Module = null,
         tap_copy_fn: ?C.Function = null,
         tap_hc_fn: ?C.Function = null,
@@ -120,6 +126,7 @@ pub fn Gpu(comptime C: type) type {
             out.bf16_gemv_m4_cta128_fn = out.projection.?.module.function("qwen4_bf16_gemv_m4_cta128") catch null;
             out.bf16_small_n_fn = out.projection.?.module.function("qwen4_bf16_proj_small_n") catch null;
             out.bf16_small_n_col_fn = out.projection.?.module.function("qwen4_bf16_proj_small_n_col") catch null;
+            out.stage_copy_fn = out.projection.?.module.function("qwen4_stage_copy") catch null;
             out.bf16_small_n_sk_fn = out.projection.?.module.function("qwen4_bf16_proj_small_n_sk") catch null;
             out.bf16_tc_16x16_fn = out.projection.?.module.function("qwen4_bf16_tc32_16x16") catch null;
             out.bf16_tc_16x32_fn = out.projection.?.module.function("qwen4_bf16_tc32_16x32") catch null;
@@ -601,6 +608,22 @@ pub fn Gpu(comptime C: type) type {
                 .grid = .{ .x = @intCast(w.params.n), .y = @intCast((x.rows + 7) / 8) },
                 .block = .{ .x = 256 },
             }, g.backend.stream, &a);
+        }
+        pub const StageCopy = extern struct {
+            src: [8]u64 = @splat(0),
+            dst: [8]u64 = @splat(0),
+            len: [8]u32 = @splat(0),
+            n: i32 = 0,
+            pad: i32 = 0,
+        };
+        /// Copy the staged segments host -> device with one kernel (false: not available, copy another way).
+        pub fn stageCopy(g: *Self, sc: StageCopy) !bool {
+            const f = g.stage_copy_fn orelse return false;
+            if (sc.n <= 0 or sc.n > 8) return false;
+            var a: C.Args = .{};
+            a.add(sc);
+            try C.launch.launch(f, .{ .grid = .{ .x = 4, .y = @intCast(sc.n), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, g.backend.stream, &a);
+            return true;
         }
         fn launchSmallN(g: *Self, x_addr: u64, w_addr: u64, y_addr: u64, rows: usize, n: usize, k: usize, ldo: usize) !bool {
             if (rows <= 128) {
@@ -1346,7 +1369,27 @@ pub fn Gpu(comptime C: type) type {
             if (act_mode != 0) return error.Qwen4ProjectionShape;
             try g.projection.?.encode(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y));
         }
+        fn flushPendingFqDown(g: *Self) !void {
+            const p = g.pending_fq_down orelse return;
+            g.pending_fq_down = null;
+            try g.projectDirect(p.w, p.x, p.y, 0);
+            if (p.low) |low| try g.hcActivationDirect(p.y, low, 4, false);
+        }
+        /// hc.up after a deferred FITQ hc.down + activation: down's tail feeds up's producer row (true: launched).
+        fn tryFqDownActUp(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !bool {
+            if (Fitq == void) return false;
+            const pd = g.pending_fq_down orelse return false;
+            const low = pd.low orelse return false;
+            const iu = w.fitq_index orelse return false;
+            const id = pd.w.fitq_index orelse return false;
+            if (!sameTensor(x, low)) return false;
+            const fq_eng = if (g.fitq) |*v| v else return false;
+            if (!try fq_eng.projectDownActUp(g.backend.stream, id, iu, pd.x, pd.y, low, y)) return false;
+            g.pending_fq_down = null;
+            return true;
+        }
         fn flushPendingProjs(g: *Self) !void {
+            try g.flushPendingFqDown();
             if (g.pending_proj_n == 0) return;
             const n = g.pending_proj_n;
             const x = g.pending_proj_x.?;
@@ -1429,6 +1472,10 @@ pub fn Gpu(comptime C: type) type {
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             if (x.rows == 0) return;
+            if (g.pending_fq_down != null) {
+                if (try g.tryFqDownActUp(w, x, y)) return;
+                try g.flushPendingFqDown();
+            }
             try g.flushPendingMoeMix();
             // Fuse immediate hc.inject [M, 4] = normed @ w_inj^T directly into pending (hc.up + hc.mix) launch!
             // Runs piggybacked on idle tail SMs of hc_up_mix, eliminating all 80 small_n_col launches at ~0 us cost!
@@ -1448,6 +1495,13 @@ pub fn Gpu(comptime C: type) type {
             if (!g.canFastBf16(w, x) or w.params.n > 8192) {
                 try g.flushPendingProjs();
                 try g.flushPendingHcUp();
+                // FITQ hc.down at one token: deferred so its launch can also run the activation and hc.up's rotation
+                if (Fitq != void and g.fitq != null and w.fitq_index != null and x.rows == 1 and g.trace == null and
+                    w.params.n == 256 and w.params.k == 4 * g.c.hidden and g.c.streams == 4)
+                {
+                    g.pending_fq_down = .{ .w = w, .x = x, .y = y };
+                    return;
+                }
                 return g.projectDirect(w, x, y, 0);
             }
             // Defer hc.up so immediate hcMix fuses (hc.up + hc.mix) into ONE Tensor Core launch with 0 HBM `up` traffic!
@@ -1659,6 +1713,13 @@ pub fn Gpu(comptime C: type) type {
             try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &x), try view(Activation.View, &y));
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
+            if (g.pending_fq_down) |*pd| {
+                if (pd.low == null and !injection and streams == 4 and sameTensor(x, pd.y) and x.width == 256 and x.rows == 1) {
+                    pd.low = y;
+                    return;
+                }
+                try g.flushPendingFqDown();
+            }
             // 1. Fuse hc_act (S=4, injection=false) directly into the epilogue of pending hc.down for M < 32
             //    (or when cuBLASLt is unavailable). For M >= 32, cuBLASLt + hc_act_vec beats Split-K TC by 1.16-1.44x!
             if (!injection and streams == 4 and g.trace == null and g.pending_proj_n == 1 and
@@ -1929,7 +1990,7 @@ pub fn Gpu(comptime C: type) type {
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
             var problem: cfg.Problem = .{};
             const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false };
+            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false, .media = state.media_ptr, .media_n = state.media_n, .media_delta = state.media_delta };
             const z = try @import("cuda_attention.zig").sizes(geometry, p);
             const l = state.layout.layers[layer];
             const mark = scratch.used;
@@ -2056,7 +2117,7 @@ pub fn Gpu(comptime C: type) type {
                 buffers[i] = x.buffer;
                 views[i] = .{ .buffer = &buffers[i], .offset = 0, .len = 0 };
             }
-            try g.attention.?.encodeInt8Batched(g.backend.stream, geometry, batch, capacity, g.c.eps, false, lp6_ptr, li_ptr, num_lanes, views);
+            try g.attention.?.encodeInt8Batched(g.backend.stream, geometry, batch, capacity, g.c.eps, false, lp6_ptr, li_ptr, num_lanes, views, g.media_base, g.media_stride);
             try g.encodeOutputGate(views[20], x, &w.qn.buffer, y);
         }
         pub fn ple(g: *Self, scratch: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {

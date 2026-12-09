@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // Qwen4 WS3 high-occupancy CUDA kernels:
 //   1. Symmetric int8 KV cache prep, Tensor-Core QSA indexer scoring, tiled int8 attention,
 //      and batched multi-stream QSA attention lanes.
@@ -112,7 +113,20 @@ __device__ __forceinline__ int li_shift(const int* LI, int l) { return LI[l]; }
 __device__ __forceinline__ int li_pos(const int* LI, int l) { return LI[MAX_LANES + l]; }
 __device__ __forceinline__ int li_rows(const int* LI, int l) { return LI[2 * MAX_LANES + l]; }
 __device__ __forceinline__ int li_row0(const int* LI, int l) { return LI[3 * MAX_LANES + l]; }
-__device__ __forceinline__ int li_lane(const int* LI, int r) { return LI[4 * MAX_LANES + r]; }
+__device__ __forceinline__ int li_media(const int* LI, int l) { return LI[4 * MAX_LANES + l]; }
+__device__ __forceinline__ int li_lane(const int* LI, int r) { return LI[5 * MAX_LANES + r]; }
+// A stream's image positions: MR = {n, delta, t[n], h[n], w[n]}; rows past n are text at pos + delta.
+// The cache row stays `pos`; M-RoPE (interleaved axes) changes the angle alone. Null: plain text positions.
+__device__ __forceinline__ int media_pos(int pos, int d, int half, const int* MR) {
+    if (!MR) return pos;
+    const int n = MR[0];
+    if (pos >= n) return pos + MR[1];
+    return MR[2 + ((d < half ? d : d - half) % 3) * n + pos];
+}
+__device__ __forceinline__ const int* lane_media(const int* LI, int l, const int* MRB, int MRS) {
+    const int m = li_media(LI, l);
+    return (m > 0 && MRB) ? MRB + static_cast<long long>(m - 1) * MRS : nullptr;
+}
 
 template <typename T>
 __device__ __forceinline__ T* lp6_at(const unsigned long long* LP6, int l, int slot) {
@@ -126,7 +140,7 @@ __device__ __forceinline__ void attn_prep_i8_body(
         __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
         float* __restrict__ KS, float* __restrict__ VS,
         __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
-        float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+        float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF, const int* MR = nullptr) {
     __shared__ float scratch[32];
     __shared__ float xs[HD];
     __shared__ float smax_k[8];
@@ -152,7 +166,7 @@ __device__ __forceinline__ void attn_prep_i8_body(
     const int p = partner(d, HALF);
     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), w[p]));
-    const float roped = rope(xn, xpn, d, HALF, pos, INV);
+    const float roped = rope(xn, xpn, d, HALF, media_pos(pos, d, HALF, MR), INV);
     if (head < NQ) {
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = __float2bfloat16_rn(roped);
     } else if (!index) {
@@ -198,7 +212,7 @@ __device__ __forceinline__ void attn_prep_i8_body(
 __device__ __forceinline__ void qsa_pool_body(
         const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
         int p0, const float* __restrict__ W, const float* __restrict__ INV,
-        float eps, int R, int DI, int HALF, int RATIO) {
+        float eps, int R, int DI, int HALF, int RATIO, const int* MR = nullptr) {
     __shared__ float scratch[32];
     __shared__ float xs[256];
     const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
@@ -212,7 +226,7 @@ __device__ __forceinline__ void qsa_pool_body(
     const int p = partner(d, HALF);
     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), W[d]));
     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), W[p]));
-    POOLED[static_cast<long long>(b) * DI + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, RATIO * b, INV));
+    POOLED[static_cast<long long>(b) * DI + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, MR), INV));
 }
 
 // Tensor-Core QSA indexer scoring for HI=4, DI=128: 4 query rows x 4 heads = 16 M-rows, 64 pooled keys per CTA.
@@ -1420,7 +1434,7 @@ extern "C" __global__ void __launch_bounds__(256)
                        __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
                        float* __restrict__ KS, float* __restrict__ VS,
                        __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
-                       float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+                       float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) { TF_PDL_TOP();
     attn_prep_i8_body(P, POS0[0] + static_cast<int>(blockIdx.x), blockIdx.x, blockIdx.y,
                       QW, KW, IW, INV, Q, KC, VC, KS, VS, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF);
 }
@@ -1432,9 +1446,9 @@ extern "C" __global__ void __launch_bounds__(256)
                            __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
                            float* __restrict__ KS, float* __restrict__ VS,
                            __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
-                           float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+                           float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF, const int* MR) { TF_PDL_TOP();
     attn_prep_i8_body(P, pos0 + static_cast<int>(blockIdx.x), blockIdx.x, blockIdx.y,
-                      QW, KW, IW, INV, Q, KC, VC, KS, VS, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF);
+                      QW, KW, IW, INV, Q, KC, VC, KS, VS, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, MR);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -1442,53 +1456,54 @@ extern "C" __global__ void __launch_bounds__(256)
                              const int* __restrict__ LI, const float* __restrict__ QW, const float* __restrict__ KW,
                              const float* __restrict__ IW, const float* __restrict__ INV,
                              __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ IQ,
-                             float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+                             float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
+                             const int* MRB, int MRS) { TF_PDL_TOP();
     const int r = blockIdx.x;
     const int l = li_lane(LI, r);
     const int pos = li_shift(LI, l) + r;
     attn_prep_i8_body(P, pos, r, blockIdx.y, QW, KW, IW, INV, Q,
                       lp6_at<int8_t>(LP6, l, 0), lp6_at<int8_t>(LP6, l, 1),
                       lp6_at<float>(LP6, l, 4), lp6_at<float>(LP6, l, 5),
-                      IQ, lp6_at<__nv_bfloat16>(LP6, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF);
+                      IQ, lp6_at<__nv_bfloat16>(LP6, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF, lane_media(LI, l, MRB, MRS));
 }
 
 extern "C" __global__ void __launch_bounds__(128)
     qwen4_qsa_pool_pos(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
                        int pos0, const float* __restrict__ W, const float* __restrict__ INV,
-                       float eps, int R, int DI, int HALF, int RATIO) {
-    qsa_pool_body(IKC, POOLED, pos0, W, INV, eps, R, DI, HALF, RATIO);
+                       float eps, int R, int DI, int HALF, int RATIO, const int* MR) { TF_PDL_TOP();
+    qsa_pool_body(IKC, POOLED, pos0, W, INV, eps, R, DI, HALF, RATIO, MR);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
     qwen4_qsa_pool_lanes(const unsigned long long* __restrict__ LP6, const int* __restrict__ LI,
                          const float* __restrict__ W, const float* __restrict__ INV,
-                         float eps, int DI, int HALF, int RATIO) {
+                         float eps, int DI, int HALF, int RATIO, const int* MRB, int MRS) { TF_PDL_TOP();
     const int l = blockIdx.y;
     qsa_pool_body(lp6_at<__nv_bfloat16>(LP6, l, 2), lp6_at<__nv_bfloat16>(LP6, l, 3),
-                  li_pos(LI, l), W, INV, eps, li_rows(LI, l), DI, HALF, RATIO);
+                  li_pos(LI, l), W, INV, eps, li_rows(LI, l), DI, HALF, RATIO, lane_media(LI, l, MRB, MRS));
 }
 
 extern "C" __global__ void __launch_bounds__(128)
     qwen4_qsa_scores_tc(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
-                        const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+                        const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) { TF_PDL_TOP();
     qsa_scores_tc_body(IQ, POOLED, POS0[0], SC, NB, RATIO, TOP, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
     qwen4_qsa_scores_tc_pos(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
-                            int pos0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+                            int pos0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) { TF_PDL_TOP();
     qsa_scores_tc_body(IQ, POOLED, pos0, SC, NB, RATIO, TOP, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2)
     qwen4_qsa_scores_tc_pos_16(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
-                               int pos0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+                               int pos0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) { TF_PDL_TOP();
     qsa_scores_tc_16_body(IQ, POOLED, pos0, SC, NB, RATIO, TOP, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
     qwen4_qsa_scores_tc_lanes(const __nv_bfloat16* __restrict__ IQ, const unsigned long long* __restrict__ LP6,
-                              const int* __restrict__ LI, float* __restrict__ SC, int NB, int RATIO, int TOP) {
+                              const int* __restrict__ LI, float* __restrict__ SC, int NB, int RATIO, int TOP) { TF_PDL_TOP();
     const int l = blockIdx.z;
     const int rows = li_rows(LI, l), r0 = li_row0(LI, l);
     if (static_cast<int>(blockIdx.x) * 4 >= rows) return;
@@ -1502,7 +1517,7 @@ extern "C" __global__ void __launch_bounds__(128)
                          const int* __restrict__ POS0, float* __restrict__ PO, float* __restrict__ PM,
                          float* __restrict__ PL, const int* __restrict__ IDS, const int* __restrict__ NKR,
                          const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
-                         int QSA) {
+                         int QSA) { TF_PDL_TOP();
     attn_chunks_i8_body(Q, KC, VC, KS, VS, POS0[0], blockIdx.x, blockIdx.y, blockIdx.z,
                         PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
@@ -1513,7 +1528,7 @@ extern "C" __global__ void __launch_bounds__(128)
                              int pos0, float* __restrict__ PO, float* __restrict__ PM,
                              float* __restrict__ PL, const int* __restrict__ IDS, const int* __restrict__ NKR,
                              const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
-                             int QSA) {
+                             int QSA) { TF_PDL_TOP();
     attn_chunks_i8_body(Q, KC, VC, KS, VS, pos0, blockIdx.x, blockIdx.y, blockIdx.z,
                         PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
@@ -1523,7 +1538,7 @@ extern "C" __global__ void __launch_bounds__(128)
                               const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                               const int* __restrict__ POS0, int total_rows, float* __restrict__ PO,
                               float* __restrict__ PM, float* __restrict__ PL,
-                              int H, int HK, int G, int CH, int NCH, float SCALE) {
+                              int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_dense_tiled<1>(Q, KC, VC, KS, VS, POS0[0], total_rows, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
 }
 
@@ -1532,7 +1547,7 @@ extern "C" __global__ void __launch_bounds__(128)
                               const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                               const int* __restrict__ POS0, int total_rows, float* __restrict__ PO,
                               float* __restrict__ PM, float* __restrict__ PL,
-                              int H, int HK, int G, int CH, int NCH, float SCALE) {
+                              int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_dense_tiled<2>(Q, KC, VC, KS, VS, POS0[0], total_rows, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
 }
 
@@ -1541,7 +1556,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                   const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                                   int pos0, int total_rows, float* __restrict__ PO,
                                   float* __restrict__ PM, float* __restrict__ PL,
-                                  int H, int HK, int G, int CH, int NCH, float SCALE) {
+                                  int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_dense_tiled<1>(Q, KC, VC, KS, VS, pos0, total_rows, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
 }
 
@@ -1550,14 +1565,14 @@ extern "C" __global__ void __launch_bounds__(128)
                                   const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                                   int pos0, int total_rows, float* __restrict__ PO,
                                   float* __restrict__ PM, float* __restrict__ PL,
-                                  int H, int HK, int G, int CH, int NCH, float SCALE) {
+                                  int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_dense_tiled<2>(Q, KC, VC, KS, VS, pos0, total_rows, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
     qwen4_qsa_union_oct(const int* __restrict__ IDS, const int* __restrict__ SPR,
                         int pos0, int total_rows, int IDW, int TOP, int RATIO, int stride_u,
-                        int* __restrict__ U_BLKS, uint8_t* __restrict__ U_MASKS, int* __restrict__ U_CNT) {
+                        int* __restrict__ U_BLKS, uint8_t* __restrict__ U_MASKS, int* __restrict__ U_CNT) { TF_PDL_TOP();
     qsa_union_oct_body(IDS, SPR, pos0, total_rows, IDW, TOP, RATIO, stride_u, U_BLKS, U_MASKS, U_CNT);
 }
 
@@ -1566,7 +1581,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                              const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                              const int* __restrict__ POS0, int total_rows, float* __restrict__ PO,
                              float* __restrict__ PM, float* __restrict__ PL,
-                             int H, int HK, int G, int CH, int NCH, float SCALE) {
+                             int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_oct_body<false>(Q, KC, VC, KS, VS, POS0[0], total_rows, PO, PM, PL, nullptr,
                                    nullptr, nullptr, nullptr, 0, H, HK, G, CH, NCH, SCALE);
 }
@@ -1576,7 +1591,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                  const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                                  int pos0, int total_rows, float* __restrict__ PO,
                                  float* __restrict__ PM, float* __restrict__ PL,
-                                 int H, int HK, int G, int CH, int NCH, float SCALE) {
+                                 int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_oct_body<false>(Q, KC, VC, KS, VS, pos0, total_rows, PO, PM, PL, nullptr,
                                    nullptr, nullptr, nullptr, 0, H, HK, G, CH, NCH, SCALE);
 }
@@ -1585,7 +1600,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
     qwen4_attn_chunks_i8_oct_pos_out(const __nv_bfloat16* __restrict__ Q, const int8_t* __restrict__ KC,
                                      const int8_t* __restrict__ VC, const float* __restrict__ KS, const float* __restrict__ VS,
                                      int pos0, int total_rows, __nv_bfloat16* __restrict__ OUT,
-                                     int H, int HK, int G, int CH, float SCALE) {
+                                     int H, int HK, int G, int CH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_oct_body<false>(Q, KC, VC, KS, VS, pos0, total_rows, nullptr, nullptr, nullptr, OUT,
                                    nullptr, nullptr, nullptr, 0, H, HK, G, CH, 1, SCALE);
 }
@@ -1597,7 +1612,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                         float* __restrict__ PM, float* __restrict__ PL,
                                         const int* __restrict__ U_BLKS, const uint8_t* __restrict__ U_MASKS,
                                         const int* __restrict__ U_CNT, int stride_u,
-                                        int H, int HK, int G, int CH, int NCH, float SCALE) {
+                                        int H, int HK, int G, int CH, int NCH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_oct_body<true>(Q, KC, VC, KS, VS, pos0, total_rows, PO, PM, PL, nullptr,
                                   U_BLKS, U_MASKS, U_CNT, stride_u, H, HK, G, CH, NCH, SCALE);
 }
@@ -1608,7 +1623,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                             int pos0, int total_rows, __nv_bfloat16* __restrict__ OUT,
                                             const int* __restrict__ U_BLKS, const uint8_t* __restrict__ U_MASKS,
                                             const int* __restrict__ U_CNT, int stride_u,
-                                            int H, int HK, int G, int CH, float SCALE) {
+                                            int H, int HK, int G, int CH, float SCALE) { TF_PDL_TOP();
     attn_chunks_i8_oct_body<true>(Q, KC, VC, KS, VS, pos0, total_rows, nullptr, nullptr, nullptr, OUT,
                                   U_BLKS, U_MASKS, U_CNT, stride_u, H, HK, G, CH, 1, SCALE);
 }
@@ -1618,7 +1633,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                const int* __restrict__ LI, float* __restrict__ PO, float* __restrict__ PM,
                                float* __restrict__ PL, const int* __restrict__ IDS, const int* __restrict__ NKR,
                                const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
-                               int QSA) {
+                               int QSA) { TF_PDL_TOP();
     const int r = blockIdx.x;
     const int l = li_lane(LI, r);
     attn_chunks_i8_body(Q, lp6_at<int8_t>(LP6, l, 0), lp6_at<int8_t>(LP6, l, 1),
@@ -1630,7 +1645,7 @@ extern "C" __global__ void __launch_bounds__(128)
 extern "C" __global__ void __launch_bounds__(256)
     qwen4_attn_merge_pos(const float* __restrict__ PO, const float* __restrict__ PM, const float* __restrict__ PL,
                          int pos0, __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
-                         const int* __restrict__ SPR, int H, int CH, int NCH, int QSA) {
+                         const int* __restrict__ SPR, int H, int CH, int NCH, int QSA) { TF_PDL_TOP();
     attn_merge_body(PO, PM, PL, pos0, blockIdx.x, blockIdx.y, OUT, NKR, SPR, H, CH, NCH, QSA);
 }
 
@@ -1987,7 +2002,7 @@ using namespace q4_gdn;
 extern "C" __global__ void __launch_bounds__(256)
     qwen4_gdn_save_conv(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
                         __nv_bfloat16* __restrict__ dest, int rows, int C, int PW,
-                        unsigned long long conv_stride_bf16, int final_only) {
+                        unsigned long long conv_stride_bf16, int final_only) { TF_PDL_TOP();
     const int r = final_only ? (rows - 1) : static_cast<int>(blockIdx.y);
     if (r >= rows) return;
     const size_t dst_row = final_only ? 0 : static_cast<size_t>(r) * conv_stride_bf16;
@@ -2031,7 +2046,7 @@ extern "C" __global__ void __launch_bounds__(128)
                            const void* __restrict__ cw, const float* state_in, const float* __restrict__ a_log,
                            const float* __restrict__ dt_bias, int rows, __nv_bfloat16* __restrict__ out,
                            float* state_out, int NK, int NV, int weight_flags,
-                           unsigned long long STATE_STRIDE, int final_only) {
+                           unsigned long long STATE_STRIDE, int final_only) { TF_PDL_TOP();
     gdn_tile_step_body<16>(P, cs, cw, state_in, a_log, dt_bias, rows, out, state_out,
                            NK, NV, weight_flags, STATE_STRIDE, final_only, blockIdx.x, blockIdx.y);
 }
@@ -2041,7 +2056,7 @@ extern "C" __global__ void __launch_bounds__(256)
                            const void* __restrict__ cw, const float* state_in, const float* __restrict__ a_log,
                            const float* __restrict__ dt_bias, int rows, __nv_bfloat16* __restrict__ out,
                            float* state_out, int NK, int NV, int weight_flags,
-                           unsigned long long STATE_STRIDE, int final_only) {
+                           unsigned long long STATE_STRIDE, int final_only) { TF_PDL_TOP();
     gdn_tile_step_body<32>(P, cs, cw, state_in, a_log, dt_bias, rows, out, state_out,
                            NK, NV, weight_flags, STATE_STRIDE, final_only, blockIdx.x, blockIdx.y);
 }
@@ -2163,7 +2178,7 @@ extern "C" __global__ void __launch_bounds__(128, 8)
                         const void* __restrict__ norm_w, float eps, int rows,
                         __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
                         __nv_bfloat16* __restrict__ conv_out, unsigned long long conv_stride_bf16,
-                        int NK, int NV, int gate, int weight_flags, int final_only) {
+                        int NK, int NV, int gate, int weight_flags, int final_only) { TF_PDL_TOP();
     const int idx = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int r = idx / NV;
     const int hv = idx - r * NV;
@@ -2175,7 +2190,7 @@ extern "C" __global__ void __launch_bounds__(128, 8)
 extern "C" __global__ void __launch_bounds__(128, 8)
     qwen4_gdn_tile_step_lanes(const GdnLane* __restrict__ lanes, const void* __restrict__ cw,
                               const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-                              int NK, int NV, int weight_flags) {
+                              int NK, int NV, int weight_flags) { TF_PDL_TOP();
     const GdnLane& l = lanes[blockIdx.z];
     if (l.rows <= 0) return;
     gdn_tile_step_body<16>(
@@ -2195,7 +2210,7 @@ extern "C" __global__ void __launch_bounds__(256, 4)
     qwen4_gdn_fused_hk_lanes_1(const GdnLane* __restrict__ lanes, const void* __restrict__ cw,
                                const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                const void* __restrict__ norm_w, float eps,
-                               int NK, int NV, int gate, int weight_flags) {
+                               int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     const GdnLane& l = lanes[blockIdx.z];
     if (l.rows <= 0) return;
     const __nv_bfloat16* __restrict__ P = reinterpret_cast<const __nv_bfloat16*>(l.proj);
@@ -2378,7 +2393,7 @@ extern "C" __global__ void __launch_bounds__(512, 2)
     qwen4_gdn_fused_hk_lanes_1_512(const GdnLane* __restrict__ lanes, const void* __restrict__ cw,
                                    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                    const void* __restrict__ norm_w, float eps,
-                                   int NK, int NV, int gate, int weight_flags) {
+                                   int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     const GdnLane& l = lanes[blockIdx.z];
     if (l.rows <= 0) return;
     const __nv_bfloat16* __restrict__ P = reinterpret_cast<const __nv_bfloat16*>(l.proj);
@@ -2556,7 +2571,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
                                      const void* __restrict__ norm_w, float eps,
                                      __nv_bfloat16* __restrict__ ys_buf, float* __restrict__ ss_part,
                                      unsigned int* __restrict__ done_cnt,
-                                     int split_v, int NK, int NV, int gate, int weight_flags) {
+                                     int split_v, int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     const int lane_id = blockIdx.z;
     const GdnLane& l = lanes[lane_id];
     if (l.rows <= 0) return;
@@ -2827,6 +2842,214 @@ extern "C" __global__ void __launch_bounds__(256, 3)
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 3)
+    qwen4_gdn_fused_hk_lanes_1_splitx(const GdnLane* __restrict__ lanes, const void* __restrict__ cw,
+                                     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                                     const void* __restrict__ norm_w, float eps,
+                                     __nv_bfloat16* __restrict__ ys_buf,
+                                     unsigned int* __restrict__ done_cnt,
+                                     int split_v, int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
+    const int lane_id = blockIdx.z;
+    const GdnLane& l = lanes[lane_id];
+    if (l.rows <= 0) return;
+
+    const __nv_bfloat16* __restrict__ P = reinterpret_cast<const __nv_bfloat16*>(l.proj);
+    const __nv_bfloat16* __restrict__ cs = reinterpret_cast<const __nv_bfloat16*>(l.cs);
+    const float* state_in = reinterpret_cast<const float*>(l.state_in);
+    __nv_bfloat16* __restrict__ out = reinterpret_cast<__nv_bfloat16*>(l.out);
+    float* __restrict__ xs = reinterpret_cast<float*>(l.xs);
+    float* state_out = reinterpret_cast<float*>(l.state_out);
+    __nv_bfloat16* __restrict__ conv_out = reinterpret_cast<__nv_bfloat16*>(l.conv_out);
+    const bool need_out = (out != nullptr);
+
+    const int hv = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int hk = hv / (NV / NK);
+    const int rows_per_split = DV / split_v;
+    const int v_base = sp * rows_per_split;
+    const int C = 2 * NK * DK + NV * DV;
+    const int PW = C + NV * DV + 2 * NV;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    __shared__ float qs[DK], ks[DK], vs_s[64], ys_s[64], gates[2];
+    __shared__ int is_last_s;
+
+    if (tid < DK) {
+        if (need_out) qs[tid] = conv_act(P, cs, cw, 0, hk * DK + tid, C, PW, weight_flags);
+        if (tid < rows_per_split) {
+            vs_s[tid] = conv_act(P, cs, cw, 0, 2 * NK * DK + hv * DV + v_base + tid, C, PW, weight_flags);
+        }
+    } else {
+        const int d = tid - DK;
+        ks[d] = conv_act(P, cs, cw, 0, NK * DK + hk * DK + d, C, PW, weight_flags);
+    }
+    __syncthreads();
+
+    if (warp < 2) {
+        if (warp == 1 || need_out) {
+            float* x = warp == 0 ? qs : ks;
+            float v4[4], ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v4[i] = x[lane * 4 + i];
+                ss = ss + v4[i] * v4[i];
+            }
+            ss = warp_sum(ss);
+            float inv = 1.0f / sqrtf(ss + 1e-6f);
+            if (warp == 0) inv = inv * (1.0f / sqrtf((float)DK));
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[lane * 4 + i] = v4[i] * inv;
+        }
+    } else if (warp == 2 && lane == 0) {
+        const float b = __bfloat162float(P[C + NV * DV + hv]);
+        const float a = __bfloat162float(P[C + NV * DV + NV + hv]);
+        gates[0] = expf(-expf(a_log[hv]) * softplusf_(a + dt_bias[hv]));
+        gates[1] = gbf(gsig(b));
+    }
+    __syncthreads();
+
+    const float g = gates[0], beta = gates[1];
+    float kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        kk[i] = ks[lane * 4 + i];
+        qq[i] = need_out ? qs[lane * 4 + i] : 0.0f;
+    }
+    const size_t sbase = (size_t)hv * DV * DK;
+    const bool a16_in = (reinterpret_cast<uintptr_t>(state_in) & 15u) == 0u;
+    const bool a16_out = state_out != nullptr && (reinterpret_cast<uintptr_t>(state_out) & 15u) == 0u;
+
+    auto load4 = [&](float (&dst)[4][4], int r_base) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* p = state_in + sbase + (size_t)(r_base + j) * DK + lane * 4;
+            if (a16_in) {
+                const float4 v = ldcs_f4(p);
+                dst[j][0] = v.x; dst[j][1] = v.y; dst[j][2] = v.z; dst[j][3] = v.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) dst[j][i] = p[i];
+            }
+        }
+    };
+    auto proc4 = [&](float (&sc)[4][4], int local_rb, int abs_rb) {
+        float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[j][i] = sc[j][i] * g;
+                kv[j] = kv[j] + sc[j][i] * kk[i];
+            }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) kv[j] = kv[j] + __shfl_xor_sync(0xffffffffu, kv[j], off);
+        float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float delta = (vs_s[local_rb + j] - kv[j]) * beta;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[j][i] = sc[j][i] + kk[i] * delta;
+                if (need_out) o[j] = o[j] + sc[j][i] * qq[i];
+            }
+        }
+        if (need_out) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) o[j] = o[j] + __shfl_xor_sync(0xffffffffu, o[j], off);
+            if (lane == 0) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) ys_s[local_rb + j] = gbf(o[j]);
+            }
+        }
+        if (state_out != nullptr) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float* p = state_out + sbase + (size_t)(abs_rb + j) * DK + lane * 4;
+                if (a16_out) {
+                    stcs_f4(p, make_float4(sc[j][0], sc[j][1], sc[j][2], sc[j][3]));
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) p[i] = sc[j][i];
+                }
+            }
+        }
+    };
+
+    if (split_v == 4) {
+        float s0[4][4];
+        load4(s0, v_base + warp * 4);
+        proc4(s0, warp * 4, v_base + warp * 4);
+    } else {
+        float s0[4][4], s1[4][4];
+        const int lr0 = warp * 8;
+        load4(s0, v_base + lr0);
+        load4(s1, v_base + lr0 + 4);
+        proc4(s0, lr0, v_base + lr0);
+        proc4(s1, lr0 + 4, v_base + lr0 + 4);
+    }
+
+    if (sp == 0 && conv_out != nullptr) {
+        for (int ch = hv * 256 + tid; ch < C; ch += NV * 256) {
+            const __nv_bfloat16 v0 = cs[(size_t)1 * C + ch];
+            const __nv_bfloat16 v1 = cs[(size_t)2 * C + ch];
+            const __nv_bfloat16 v2 = P[ch];
+            conv_out[(size_t)0 * C + ch] = v0;
+            conv_out[(size_t)1 * C + ch] = v1;
+            conv_out[(size_t)2 * C + ch] = v2;
+        }
+    }
+
+    if (!need_out) return;
+    __syncthreads();
+    // This split's ys (gbf-rounded: bf16 holds them exactly); the last split of the head finishes it as
+    // qwen4_gdn_fused_hk_lanes_1_512 does, op for op: the norm sum over lane 4 + i then warp_sum, rinv, then
+    // thread d's output and the 32-row warp sums. Rows are independent, so the state and ys bits are the 512's.
+    const size_t y_head_off = ((size_t)lane_id * NV + hv) * DV;
+    if (tid < rows_per_split) ys_buf[y_head_off + v_base + tid] = __float2bfloat16_rn(ys_s[tid]);
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int old = atomicAdd(&done_cnt[lane_id * NV + hv], 1u);
+        const int last = (old == static_cast<unsigned int>(split_v - 1)) ? 1 : 0;
+        is_last_s = last;
+        if (last) stcg_u32(&done_cnt[lane_id * NV + hv], 0u);
+    }
+    __syncthreads();
+    if (!is_last_s) return;
+    __threadfence();
+    __shared__ float yall[DV];
+    __shared__ float rinv_s;
+    if (tid < DV) yall[tid] = __bfloat162float(__ushort_as_bfloat16(__ldcg(reinterpret_cast<const unsigned short*>(ys_buf + y_head_off + tid))));
+    __syncthreads();
+    if (warp == 0) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float y = yall[lane * 4 + i];
+            ss = ss + y * y;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) rinv_s = 1.0f / sqrtf(ss / (float)DV + eps);
+    }
+    __syncthreads();
+    if (tid < DV) {
+        const int d = tid, w4 = d >> 5;
+        const float nw = (weight_flags & 2) ? __ldg(static_cast<const float*>(norm_w) + d)
+                                            : __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(norm_w) + d));
+        const float weighted = gbf(yall[d] * rinv_s) * nw;
+        const float yn = (weight_flags & 4) ? weighted : gbf(weighted);
+        const float z = __bfloat162float(P[C + hv * DV + d]);
+        const float o = gbf(yn * (gate ? gsig(z) : gsilu(z)));
+        out[(size_t)hv * DV + d] = __float2bfloat16_rn(o);
+        const float gs = warp_sum(o);
+        if (lane == 0) xs[(size_t)hv * (DV / 32) + w4] = gs;
+    }
+}
 // High-BW 1-KERNEL FUSED multi-row batched GDN (rows <= 8, grid=(NV, 1, num_lanes), block=512):
 // - 0 bytes stack frame, <= 64 regs (2 CTAs/SM!), 0 spills!
 // - Parallel 512t Q/K/V conv + 16-warp Q/K norm & pairwise M/A + parallel W/Q/U build.
@@ -2837,7 +3060,7 @@ extern "C" __global__ void __launch_bounds__(512, 2)
     qwen4_gdn_fused_lanes_multi(const GdnLane* __restrict__ lanes, const void* __restrict__ cw,
                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                 const void* __restrict__ norm_w, float eps,
-                                int NK, int NV, int gate, int weight_flags) {
+                                int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     constexpr int MAX_R = 8;
     const int lane_id = blockIdx.z;
     const GdnLane& l = lanes[lane_id];
@@ -3411,7 +3634,7 @@ extern "C" __global__ void __launch_bounds__(128, 6)
                                       const void* __restrict__ norm_w, float eps,
                                       __nv_bfloat16* __restrict__ ys_buf, float* __restrict__ ss_part,
                                       unsigned int* __restrict__ done_cnt,
-                                      int split_v, int NK, int NV, int gate, int weight_flags) {
+                                      int split_v, int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     constexpr int MAX_R = 8;
     const int lane_id = blockIdx.z;
     const GdnLane& l = lanes[lane_id];
@@ -3997,7 +4220,7 @@ extern "C" __global__ void __launch_bounds__(128, 6)
                           const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                           float* __restrict__ qn_ws, float* __restrict__ kn_ws,
                           __nv_bfloat16* __restrict__ v_ws, float* __restrict__ gb_ws,
-                          int max_rows_stride, int NK, int NV, int weight_flags) {
+                          int max_rows_stride, int NK, int NV, int weight_flags) { TF_PDL_TOP();
     const int lane_id = blockIdx.y;
     const GdnLane& l = lanes[lane_id];
     const int rows = l.rows;
@@ -4134,7 +4357,7 @@ extern "C" __global__ void __launch_bounds__(256, 4)
     qwen4_gdn_fused_hk_lanes_multi(const GdnLane* __restrict__ lanes,
                                    const float* __restrict__ qn_ws, const float* __restrict__ kn_ws,
                                    const __nv_bfloat16* __restrict__ v_ws, const float* __restrict__ gb_ws,
-                                   int max_rows_stride, int NK, int NV) {
+                                   int max_rows_stride, int NK, int NV) { TF_PDL_TOP();
     constexpr int MAX_PRE = 8;
     constexpr int TILE_V = 16;
     const int lane_id = blockIdx.z;
@@ -4253,7 +4476,7 @@ extern "C" __global__ void __launch_bounds__(256, 4)
 
 extern "C" __global__ void __launch_bounds__(128, 8)
     qwen4_gdn_norm_gate_lanes(const GdnLane* __restrict__ lanes, const void* __restrict__ norm_w,
-                              float eps, int NK, int NV, int gate, int weight_flags) {
+                              float eps, int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     const GdnLane& l = lanes[blockIdx.z];
     const int idx = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int r = idx / NV;
@@ -4272,7 +4495,7 @@ extern "C" __global__ void __launch_bounds__(128, 8)
 
 extern "C" __global__ void __launch_bounds__(128, 8)
     qwen4_gdn_norm_gate_lanes_noconv(const GdnLane* __restrict__ lanes, const void* __restrict__ norm_w,
-                                     float eps, int NK, int NV, int gate, int weight_flags) {
+                                     float eps, int NK, int NV, int gate, int weight_flags) { TF_PDL_TOP();
     const GdnLane& l = lanes[blockIdx.z];
     if (l.out == 0) return;
     const int idx = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
@@ -4298,7 +4521,7 @@ extern "C" __global__ void __launch_bounds__(128, 6)
                             float* __restrict__ qn, float* __restrict__ kn,
                             __nv_bfloat16* __restrict__ v_out, float* __restrict__ gb,
                             float* __restrict__ glog_out,
-                            int rows, int NK, int NV, int weight_flags, int tf32_qk) {
+                            int rows, int NK, int NV, int weight_flags, int tf32_qk) { TF_PDL_TOP();
     constexpr int RT = 16;
     const int r0 = static_cast<int>(blockIdx.x) * RT;
     const int blk = blockIdx.y, t = threadIdx.x;
@@ -4407,7 +4630,7 @@ extern "C" __global__ void __launch_bounds__(128)
     qwen4_gdn_prefill_scan(const float* __restrict__ qn, const float* __restrict__ kn,
                            const __nv_bfloat16* __restrict__ v_in, const float* __restrict__ gb,
                            const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
-                           int rows, int NK, int NV, unsigned long long STATE_STRIDE, int final_only) {
+                           int rows, int NK, int NV, unsigned long long STATE_STRIDE, int final_only) { TF_PDL_TOP();
     constexpr int STEPS = 8;
     constexpr int TILE_V = 16;
     __shared__ __align__(16) float4 ks_s[2][STEPS][DK / 4];
@@ -4503,7 +4726,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
                       const float* __restrict__ glog,
                       float* __restrict__ W_out, float* __restrict__ U_out,
                       float* __restrict__ M_out, float* __restrict__ G_out,
-                      int rows, int NK, int NV) {
+                      int rows, int NK, int NV) { TF_PDL_TOP();
     constexpr int BT = 64;
     const int ch = blockIdx.x, hv = blockIdx.y;
     const int hk = hv / (NV / NK);
@@ -4837,7 +5060,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
                       const float* __restrict__ W_in, const float* __restrict__ U_in,
                       const float* __restrict__ M_in, const float* __restrict__ G_in,
                       const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
-                      int rows, int NK, int NV) {
+                      int rows, int NK, int NV) { TF_PDL_TOP();
     constexpr int BT = 64;
     constexpr int TV = 32;
     const int tile = blockIdx.x, hv = blockIdx.y;
@@ -5098,7 +5321,7 @@ extern "C" __global__ void __launch_bounds__(128, 6)
                                __nv_bfloat16* __restrict__ qn_bf, __nv_bfloat16* __restrict__ kn_bf,
                                __nv_bfloat16* __restrict__ v_out, float* __restrict__ beta_out,
                                float* __restrict__ glog_out,
-                               int rows, int NK, int NV, int weight_flags) {
+                               int rows, int NK, int NV, int weight_flags) { TF_PDL_TOP();
     constexpr int RT = 32;
     const int r0 = static_cast<int>(blockIdx.x) * RT;
     const int blk = blockIdx.y, t = threadIdx.x;
@@ -5210,7 +5433,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
                            const float* __restrict__ glog,
                            __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
                            __nv_bfloat16* __restrict__ M_out, float* __restrict__ G_out,
-                           int rows, int NK, int NV) {
+                           int rows, int NK, int NV) { TF_PDL_TOP();
     constexpr int BT = 64;
     const int ch = blockIdx.x, hv = blockIdx.y;
     const int hk = hv / (NV / NK);
@@ -5558,7 +5781,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                            const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
                            const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ G_in,
                            const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
-                           int rows, int NK, int NV) {
+                           int rows, int NK, int NV) { TF_PDL_TOP();
     constexpr int BT = 64;
     constexpr int TV = 32;
     const int tile = blockIdx.x, hv = blockIdx.y;
@@ -5818,7 +6041,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
                               const float* __restrict__ glog,
                               __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
                               __nv_bfloat16* __restrict__ M_out, float* __restrict__ G_out,
-                              int rows, int NK, int NV) {
+                              int rows, int NK, int NV) { TF_PDL_TOP();
     constexpr int BT = 64;
     const int ch = blockIdx.x, hk = blockIdx.y;
     const int hv0 = hk * 2;
@@ -6288,14 +6511,14 @@ extern "C" __global__ void __launch_bounds__(512)
                          const float* __restrict__ CW, const __nv_bfloat16* H,
                          __nv_bfloat16* HOUT, __nv_bfloat16* __restrict__ NROW,
                          __nv_bfloat16* __restrict__ KEPT, unsigned long long tail_stride_bf16,
-                         float eps, int rows, int D, int S, int TAPS, int DIL, int final_only) {
+                         float eps, int rows, int D, int S, int TAPS, int DIL, int final_only) { TF_PDL_TOP();
     ple_conv_fused_body(GATED, PSS, NC, TAIL, CW, H, HOUT, NROW, KEPT, tail_stride_bf16,
                         eps, rows, D, S, TAPS, DIL, final_only, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(512)
     qwen4_ple_gate_lanes(const PleLane* __restrict__ lanes, const float* __restrict__ NK,
-                         const float* __restrict__ NQ, float eps, int D, int S) {
+                         const float* __restrict__ NQ, float eps, int D, int S) { TF_PDL_TOP();
     const PleLane& l = lanes[blockIdx.z];
     const int r = blockIdx.x;
     if (r >= l.rows) return;
@@ -6306,7 +6529,7 @@ extern "C" __global__ void __launch_bounds__(512)
 
 extern "C" __global__ void __launch_bounds__(512)
     qwen4_ple_conv_fused_lanes(const PleLane* __restrict__ lanes, const float* __restrict__ NC,
-                               const float* __restrict__ CW, float eps, int D, int S, int TAPS, int DIL) {
+                               const float* __restrict__ CW, float eps, int D, int S, int TAPS, int DIL) { TF_PDL_TOP();
     const PleLane& l = lanes[blockIdx.z];
     const int r = blockIdx.x;
     if (r >= l.rows) return;
@@ -6321,3 +6544,5 @@ extern "C" __global__ void __launch_bounds__(512)
         reinterpret_cast<__nv_bfloat16*>(l.kept),
         l.tail_stride_bf16, eps, l.rows, D, S, TAPS, DIL, l.final_only, r);
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

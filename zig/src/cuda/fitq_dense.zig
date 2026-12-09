@@ -225,6 +225,7 @@ pub const Kit = struct {
     acc0: u64 = 0,
     cnt0: u64 = 0,
     rot_spread: u64 = 0,
+    tail_done: u64 = 0, // ActRot arrival counter (zero between launches)
     tabs: std.ArrayList(Tab) = .empty,
     tables: std.ArrayList(Table) = .empty,
     map: std.AutoHashMapUnmanaged(Key, usize) = .empty,
@@ -262,7 +263,7 @@ pub const Kit = struct {
         if (k_most == 0) return kit;
 
         const rows_bytes = aligned(fitq.rowsBytes(cap, k_most));
-        const total = rows_bytes + acc_most + cnt_most + aligned(host.rot_spread_bytes) + nacc_most + seg_bytes;
+        const total = rows_bytes + acc_most + cnt_most + aligned(host.rot_spread_bytes) + nacc_most + seg_bytes + 256;
         const work = try DeviceBuffer.alloc(d, @max(total, 256));
         kit.work = work;
         try work.fill8(0, null);
@@ -274,6 +275,7 @@ pub const Kit = struct {
         kit.rot_spread = kit.cnt0 + cnt_most;
         const nacc0 = kit.rot_spread + aligned(host.rot_spread_bytes);
         var seg_at = nacc0 + nacc_most;
+        kit.tail_done = nacc0 + nacc_most + seg_bytes;
 
         var once_most: usize = 0;
         try kit.tables.ensureTotalCapacity(gpa, calls.len);
@@ -333,6 +335,13 @@ pub const Kit = struct {
                 if (rows == 1 and !shared_next and l.rot_in == 2048 and (l.k == 2048 or l.k == 4096) and l.isign != 0) {
                     if (try kit.tryExecRotDecodeM1(s, k, l, in, outs, ldo)) continue;
                 }
+                if (rows == 1 and !shared_next and l.rot_in == 256 and l.k == 256 and l.code == .plain8 and l.isign != 0 and l.narrow and 1 >= l.narrow_from) {
+                    var ns = l.narrow_seg;
+                    const mi = l.member_idx[0];
+                    if (outs) |o| ns.out = o[mi];
+                    if (ldo) |ld| ns.ldo = @intCast(ld[mi]);
+                    if (try k.p5k.tryLaunchRot256NarrowPlain8(s, ns, in, l.isign)) continue;
+                }
                 if (l.rot_in == 2048 and l.k == 4096 and l.isign != 0) {
                     try k.p5k.produce2048_4k(s, in, l.k, l.isign, kit.x, rows);
                 } else {
@@ -341,6 +350,32 @@ pub const Kit = struct {
             }
             try kit.execLaunch(s, k, l, outs, ldo, rows);
         }
+    }
+
+    /// One token: hyper-connection down-projection `down` (into `out`) whose last CTA also applies the S = 4 HC
+    /// activation (into `low`) and rot_256_8's rotation and quantization into `kit.x`, the row `up`'s launch reads
+    /// (runFed). False (nothing launched) when the shapes or kernels do not fit.
+    pub fn runDownActRot(kit: *const Kit, s: Stream, k: *const Kernels, down: *const Table, in: u64, out: u64, ldo: u32, up: *const Table, low: u64) !bool {
+        const mode = k.p5k.actRotMode();
+        if (!optOn() or kit.tail_done == 0 or mode == 0) return false;
+        if (down.count != 1 or up.count != 1 or down.call.n != 1 or up.call.n != 1) return false;
+        const l = &down.l[0];
+        const lu = &up.l[0];
+        if (!l.produce or l.code != .plain8 or !l.narrow or l.narrow_from > 1 or l.narrow_seg.n != 256 or l.narrow_seg.tok_in != 0) return false;
+        if (l.rot_in == 2048 or l.rot_in == 256 or l.isign == 0) return false; // runInto's own fused producers
+        if (!lu.produce or lu.code != .plain8 or lu.rot_in != 256 or lu.k != 256 or lu.isign == 0 or low % 16 != 0 or out % 16 != 0) return false;
+        try k.produce(s, in, l.k, l.k, l.rot_in, l.isign, 0, 0, kit.x, 1, kit.rot_spread);
+        var ns = l.narrow_seg;
+        ns.out = out;
+        ns.ldo = @intCast(ldo);
+        const ar: fitq.p5.Kernels.ActRot = .{ .isign = lu.isign, .xq = kit.x.xq, .xamax = kit.x.amax, .xsum = kit.x.sum, .done = kit.tail_done, .y = low, .nblk = @divExact(ns.n128, 128) };
+        if (mode == 1) {
+            try k.p5k.launchNarrowActRot(s, ns, ar);
+        } else {
+            try kit.execLaunch(s, k, l, &.{out}, &.{ldo}, 1);
+            try k.p5k.launchActRot256(s, out, ar);
+        }
+        return true;
     }
 
     /// Execute a single launch whose producer rows were already written into `kit.x` (e.g. by fitq_fuse.norm/act).
@@ -380,7 +415,7 @@ pub const Kit = struct {
         if (l.code == .plain8 and l.k == 2048) {
             return k.p5k.tryLaunchRotSkPlain8M1(s, segs, in, l.isign);
         }
-        if (l.code == .t5 or l.code == .t6) {
+        if (l.code == .t4 or l.code == .t5 or l.code == .t6) {
             return k.p5k.tryLaunchRotSkT56M1(s, l.code, segs, in, l.isign);
         }
         return false;

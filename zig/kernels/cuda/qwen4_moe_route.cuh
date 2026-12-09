@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 #pragma once
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -283,7 +284,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_mix_f32(
     const __nv_bfloat16 * __restrict__ shared,
     const __nv_bfloat16 * __restrict__ gate,
     __nv_bfloat16 * __restrict__ out,
-    unsigned d) {
+    unsigned d) { TF_PDL_TOP();
     const unsigned row = blockIdx.y;
     __shared__ float sw[q4_top];
     __shared__ float sg;
@@ -351,17 +352,17 @@ extern "C" __global__ void __launch_bounds__(256) q4_mix_f32(
 // Keep the production ABI; only negative-control entry points receive a repeat counter.
 #define Q4_ROUTE_ARGS const __nv_bfloat16 *logits, int *picks, __nv_bfloat16 *weights
 #define Q4_MIX_ARGS const __nv_bfloat16 *experts, const __nv_bfloat16 *weights, const __nv_bfloat16 *shared, const __nv_bfloat16 *gate, __nv_bfloat16 *out, unsigned d
-extern "C" __global__ void __launch_bounds__(256) q4_route(Q4_ROUTE_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) q4_route(Q4_ROUTE_ARGS) { TF_PDL_TOP();
     route_row<0>(logits, picks, weights, 0);
 }
-extern "C" __global__ void __launch_bounds__(128) q4_mix(Q4_MIX_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) q4_mix(Q4_MIX_ARGS) { TF_PDL_TOP();
     mix_row<0>(experts, weights, shared, gate, out, d, 0);
 }
 #define Q4_CONTROL(label, fault) \
-extern "C" __global__ void __launch_bounds__(256) q4_route_##label(Q4_ROUTE_ARGS, unsigned repeat) { \
+extern "C" __global__ void __launch_bounds__(256) q4_route_##label(Q4_ROUTE_ARGS, unsigned repeat) { TF_PDL_TOP(); \
     route_row<fault>(logits, picks, weights, repeat); \
 } \
-extern "C" __global__ void __launch_bounds__(128) q4_mix_##label(Q4_MIX_ARGS, unsigned repeat) { \
+extern "C" __global__ void __launch_bounds__(128) q4_mix_##label(Q4_MIX_ARGS, unsigned repeat) { TF_PDL_TOP(); \
     mix_row<fault>(experts, weights, shared, gate, out, d, repeat); \
 }
 Q4_CONTROL(bad_nan, 1)

@@ -209,6 +209,11 @@ pub const Experts = struct {
     u1_dn_kt8_act_r256_fn: Function,
     u1_2phase_128_fn: Function,
     u1_2phase_occ: u32,
+    /// 8-warp variant (one CTA an SM); null when the module lacks it
+    u1_2phase_w8_fn: ?Function = null,
+    u1_2phase_w8_occ: u32 = 0,
+    /// the 8-warp variant with x rotated in every CTA (no CTA 0 flag); TF_MOE_LOCALROT
+    u1_2phase_w8lr_fn: ?Function = null,
     pre_tables_t16_fn: Function,
     selfplan_t16_fn: Function,
     selfplan_t16_fast_fn: Function,
@@ -274,6 +279,8 @@ pub const Experts = struct {
             .u1_gu_r2048_fn = try mod.function("tf_fitq_moe_u1_gu_r2048"),
             .u1_dn_kt8_act_r256_fn = try mod.function("tf_fitq_moe_u1_dn_kt8_act_r256"),
             .u1_2phase_128_fn = try mod.function("tf_fitq_moe_u1_2phase_128"),
+            .u1_2phase_w8_fn = mod.function("tf_fitq_moe_u1_2phase_128w8") catch null,
+            .u1_2phase_w8lr_fn = mod.function("tf_fitq_moe_u1_2phase_128w8_lr") catch null,
             .u1_2phase_occ = 1,
             .pre_tables_t16_fn = try mod.function("tf_fitq_moe_pre_tables_t16"),
             .selfplan_t16_fn = try mod.function("tf_fitq_moe_selfplan_t16"),
@@ -328,6 +335,7 @@ pub const Experts = struct {
         };
         e.vp_occ = .{ @max(try e.vp_fns[0].occupancy(gx_threads, gx_shared), 1), @max(try e.vp_fns[1].occupancy(gx_threads, gx_shared), 1) };
         e.u1_2phase_occ = @max(try e.u1_2phase_128_fn.occupancy(128, 0), 1);
+        if (e.u1_2phase_w8_fn) |f| e.u1_2phase_w8_occ = try f.occupancy(256, 0);
         for (&e.mix10_occ, e.mix10_fns) |*o, f| o.* = @max(try f.occupancy(gx_threads, gx_shared), 1);
         e.mix10_p_occ = @max(try e.mix10_p_fn.occupancy(gx_threads, gx_shared), 1);
         for (&e.mix10f_occ, e.mix10f_fns, [2]u32{ gx_threads, gx_wide_threads }) |*o, f, t| o.* = @max(try f.occupancy(t, mixFedShared(t / 32, 8 * 512)), 1);

@@ -1,3 +1,4 @@
+#include "../tf_pdl.cuh"
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -70,7 +71,7 @@ __device__ uint64_t tf_row_max_column(const void* input, int64_t row, int64_t vo
 }
 
 extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_kernel(
-        const void* input, int64_t* ids, int64_t rows, int64_t vocab, int64_t stride, int32_t dtype) {
+        const void* input, int64_t* ids, int64_t rows, int64_t vocab, int64_t stride, int32_t dtype) { TF_PDL_TOP();
     const int64_t row = int64_t(blockIdx.x);
     if (row >= rows) return;
     if (vocab < 1 || stride < vocab || (dtype != 0 && dtype != 1)) {
@@ -82,7 +83,7 @@ extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_kernel(
 }
 
 extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_i32_kernel(
-        const void* input, int32_t* ids, int64_t rows, int64_t vocab, int64_t stride, int32_t dtype) {
+        const void* input, int32_t* ids, int64_t rows, int64_t vocab, int64_t stride, int32_t dtype) { TF_PDL_TOP();
     const int64_t row = int64_t(blockIdx.x);
     if (row >= rows) return;
     if (vocab < 1 || stride < vocab || (dtype != 0 && dtype != 1)) {
@@ -97,7 +98,7 @@ extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_i32_kernel(
 // and writes its exact TFMaxCandidate partial to `partials[row * parts + part]`.
 extern "C" __global__ __launch_bounds__(256) void tf_argmax_rows_i32_part_kernel(
         const void* input, TFMaxCandidate* partials, int64_t rows, int64_t vocab,
-        int64_t stride, int32_t dtype, int32_t parts) {
+        int64_t stride, int32_t dtype, int32_t parts) { TF_PDL_TOP();
     const int64_t part = int64_t(blockIdx.x);
     const int64_t row = int64_t(blockIdx.y);
     if (row >= rows || part >= parts) return;
@@ -149,7 +150,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_argmax_rows_i32_part_kernel
 
 // Stage 2 of multi-CTA split-vocab argmax: 1 warp per row reduces `parts` partials with exact tie/NaN order.
 extern "C" __global__ __launch_bounds__(256) void tf_argmax_rows_i32_join_kernel(
-        const TFMaxCandidate* partials, int32_t* ids, int64_t rows, int32_t parts) {
+        const TFMaxCandidate* partials, int32_t* ids, int64_t rows, int32_t parts) { TF_PDL_TOP();
     const int64_t row = int64_t(blockIdx.x);
     if (row >= rows) return;
     if (parts < 1) {
@@ -205,3 +206,11 @@ extern "C" int tf_argmax_rows_i32(const void* input, int32_t* ids, int64_t rows,
     tf_argmax_rows_i32_kernel<<<unsigned(rows), 256, 0, stream>>>(input, ids, rows, vocab, stride, dtype);
     return int(cudaGetLastError());
 }
+
+
+// Token ids into page-locked mapped host memory (zero copy): the host reads them as the stream drains.
+extern "C" __global__ void tf_copy_u32_host_kernel(const uint32_t* src, volatile uint32_t* dst, int32_t n) { TF_PDL_TOP();
+    for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) dst[i] = src[i];
+    __threadfence_system();
+}
+extern "C" __device__ int tf_pdl_all = 1;

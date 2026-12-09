@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // All-K-in-flight decode router logits + vectorized warp top-k + optional strided EP remap (bit-identical).
 #pragma once
 
@@ -178,7 +179,7 @@ __device__ __forceinline__ void topk_warp_fused_v2(const float* row, int NE, int
 extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode_v2(
     const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
     int M, int D, int E, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
-    int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local, unsigned* __restrict__ ARRIVE) {
+    int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local, unsigned* __restrict__ ARRIVE) { TF_PDL_TOP();
     constexpr int KC = 512, MT = 8, EB = 8, PF = 4, NW = 8, NT = NW * 32;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int LD = D + 8, m0 = blockIdx.x * MT, xr = min(MT, M - m0), chunks = (D + KC - 1) / KC;

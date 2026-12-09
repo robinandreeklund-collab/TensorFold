@@ -4,6 +4,8 @@ const cfg = @import("config.zig");
 const wo = @import("core").weight_only;
 pub const max_rows: usize = 2048;
 pub const max_lanes: usize = 32;
+/// LI's per-lane words before its per-row lane ids: shift, pos0, rows, row0, media.
+pub const li_header: usize = 5 * max_lanes;
 pub const Geometry = struct {
     heads: usize,
     kv: usize,
@@ -34,7 +36,8 @@ pub const Geometry = struct {
         return std.math.add(usize, try std.math.mul(usize, g.top, g.ratio), g.ratio);
     }
 };
-pub const Call = struct { rows: usize, start: usize, capacity: usize, eps: f32, gate: bool = true };
+/// `media`: the stream's image-position block on the device ({n, delta, t[n], h[n], w[n]} i32s), 0 for text positions.
+pub const Call = struct { rows: usize, start: usize, capacity: usize, eps: f32, gate: bool = true, media: u64 = 0, media_n: usize = 0, media_delta: i32 = 0 };
 pub const LaneMeta = struct {
     kc: u64,
     vc: u64,
@@ -44,6 +47,8 @@ pub const LaneMeta = struct {
     vs: u64,
     pos0: usize,
     rows: usize,
+    /// The stream's image-position block, 1-based in the engine's media buffer; 0: text positions.
+    media: u32 = 0,
 };
 pub const BatchInfo = struct {
     total_rows: usize,
@@ -64,8 +69,8 @@ pub fn fillLaneTables(lanes: []const LaneMeta, lp6_out: []u64, li_out: []i32) !B
         max_end = @max(max_end, try std.math.add(usize, l.pos0, l.rows));
     }
     if (total_rows > 4096) return error.Qwen4AttentionShape;
-    if (li_out.len < 4 * max_lanes + total_rows) return error.Qwen4AttentionBuffer;
-    @memset(li_out[0 .. 4 * max_lanes], 0);
+    if (li_out.len < li_header + total_rows) return error.Qwen4AttentionBuffer;
+    @memset(li_out[0..li_header], 0);
     var r0: usize = 0;
     for (lanes, 0..) |l, idx| {
         lp6_out[6 * idx + 0] = l.kc;
@@ -78,7 +83,8 @@ pub fn fillLaneTables(lanes: []const LaneMeta, lp6_out: []u64, li_out: []i32) !B
         li_out[max_lanes + idx] = @intCast(l.pos0);
         li_out[2 * max_lanes + idx] = @intCast(l.rows);
         li_out[3 * max_lanes + idx] = @intCast(r0);
-        for (0..l.rows) |dr| li_out[4 * max_lanes + r0 + dr] = @intCast(idx);
+        li_out[4 * max_lanes + idx] = @intCast(l.media);
+        for (0..l.rows) |dr| li_out[li_header + r0 + dr] = @intCast(idx);
         r0 += l.rows;
     }
     return .{ .total_rows = total_rows, .max_rows = max_lane_rows, .max_end = max_end };
@@ -152,6 +158,9 @@ pub fn Kernels(comptime cuda: type) type {
         chunks_i8_lanes: ?cuda.Function = null,
         merge_pos: ?cuda.Function = null,
         merge_lanes: ?cuda.Function = null,
+        /// fn_attn_prep_media and fn_qsa_pool_media: the bf16 cache's rows at an image stream's three positions.
+        prep_media: ?cuda.Function = null,
+        pool_media: ?cuda.Function = null,
         sms: usize = 74,
         split_ws: ?cuda.DeviceBuffer = null,
         pub fn load(d: *const cuda.Driver, attention: []const u8, batch: []const u8) !Self {
@@ -169,6 +178,8 @@ pub fn Kernels(comptime cuda: type) type {
                 if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
             }
             try out.f[4].allowDynamicShared(shared);
+            out.prep_media = a.function("fn_attn_prep_media") catch null;
+            out.pool_media = a.function("fn_qsa_pool_media") catch null;
             if (kv8_img.len > 0) {
                 var k8 = try cuda.Module.load(d, kv8_img);
                 errdefer k8.unload();
@@ -293,12 +304,23 @@ pub fn Kernels(comptime cuda: type) type {
             ptrs(&a, &.{ pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], pointers[10], pointers[11] });
             a.add(p.eps);
             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
-            try k.go(s, 0, .{ p.rows, g.heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
+            const with_media = p.media != 0 and k.prep_media != null and k.pool_media != null;
+            if (with_media) {
+                a.add(p.media + 8); // past the block's {n, delta}
+                ints(&a, &.{p.media_n});
+                a.add(@as(c_int, p.media_delta));
+                try cuda.launch.launch(k.prep_media.?, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+            } else try k.go(s, 0, .{ p.rows, g.heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
             a = .{};
             ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
             a.add(p.eps);
             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
-            try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
+            if (with_media) {
+                a.add(p.media + 8);
+                ints(&a, &.{p.media_n});
+                a.add(@as(c_int, p.media_delta));
+                try cuda.launch.launch(k.pool_media.?, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+            } else try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
             a = .{};
             ptrs(&a, &.{ pointers[10], pointers[12], pointers[1], pointers[13] });
             ints(&a, &.{ z.score_stride, g.index_heads, g.ratio, g.top });
@@ -469,6 +491,7 @@ pub fn Kernels(comptime cuda: type) type {
             ptrs(&a, &.{ pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], scale_ptrs[0], scale_ptrs[1], pointers[10], pointers[11] });
             a.add(p.eps);
             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+            a.add(p.media);
             try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
 
             a = .{};
@@ -477,6 +500,7 @@ pub fn Kernels(comptime cuda: type) type {
             ptrs(&a, &.{ pointers[5], pointers[6] });
             a.add(p.eps);
             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
+            a.add(p.media);
             try cuda.launch.launch(pool_fn, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 
             const max_complete = (p.start + p.rows) / g.ratio;
@@ -673,6 +697,8 @@ pub fn Kernels(comptime cuda: type) type {
             li_ptr: u64,
             num_lanes: usize,
             views: [23]View,
+            media_base: u64,
+            media_stride: usize,
         ) !void {
             if (s.d != k.attention.d) return error.Qwen4AttentionContext;
             if (num_lanes == 0 or num_lanes > max_lanes or batch.total_rows == 0 or batch.total_rows > 4096) return error.Qwen4AttentionShape;
@@ -700,12 +726,16 @@ pub fn Kernels(comptime cuda: type) type {
             ptrs(&a, &.{ pointers[0], lp6_ptr, li_ptr, pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[10] });
             a.add(eps);
             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+            a.add(media_base);
+            ints(&a, &.{media_stride});
             try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(batch.total_rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
 
             a = .{};
             ptrs(&a, &.{ lp6_ptr, li_ptr, pointers[5], pointers[6] });
             a.add(eps);
             ints(&a, &.{ g.index_dim, g.rotary / 2, g.ratio });
+            a.add(media_base);
+            ints(&a, &.{media_stride});
             try cuda.launch.launch(pool_fn, .{ .grid = .{ .x = @intCast(batch.max_rows / g.ratio + 2), .y = @intCast(num_lanes), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 
             const max_complete = batch.max_end / g.ratio;

@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // FITQ 1.0 decode instances (t2, t2p5, t3, t3p5, t4, t5, t6, plain8): 1..128 rows, u4v, table, narrow, 8p, 16k.
 #include "fitq_rot.cuh"
 #include "fitq_narrow.cuh"
@@ -6,10 +7,10 @@
 #include "fitq_t8_u1.cuh"
 
 #define TF_FITQ_DEC(NAME, DEC, NTX, MB)                                                                                \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_##NTX(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_##NTX(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_FULL, NTX, 4, 1, NTX == 2 && MB == 4>(segs, nseg, rows);          \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_##NTX##_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_##NTX##_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_ACC, NTX, 4, 1, NTX == 2 && MB == 4>(segs, nseg, rows);           \
     }
 
@@ -39,10 +40,10 @@ TF_FITQ_DEC(plain8_hp, T8Pipe, 1, 3)
 
 // Split-trellis zero-sum u4v instances: _4v (1..4 rows for t3p5..t6) and _8v (5..8 rows for t3p5/t4).
 #define TF_FITQ_DEC_U4V(NAME, DEC, MB)                                                                                 \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { tf_fitq::l2_prefetch_tab<tf_fitq::DEC>(segs, nseg); TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_FULL, 1, 4>(segs, nseg, rows, vs);                                \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_##NAME##_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { tf_fitq::l2_prefetch_tab<tf_fitq::DEC>(segs, nseg); TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_ACC, 1, 4>(segs, nseg, rows, vs);                                 \
     }
 TF_FITQ_DEC_U4V(t3p5_4v, Fq10T3p5U4v, 2)
@@ -58,19 +59,19 @@ TF_FITQ_DEC(t3p5, Fq10T3p5, 4, 1) TF_FITQ_DEC(t4, Fq10T4, 4, 1) TF_FITQ_DEC(t5, 
 TF_FITQ_DEC(t6, Fq10T6, 4, 1) TF_FITQ_DEC(plain8, T8, 4, 1)
 
 // Compact 32 KiB 2-half reduction plain8 for 17..32 rows (occ86=2 on 99 KiB GPUs, zero spills).
-extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_plain8_4c(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_plain8_4c(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::gdec_plain8_4c_body<tf_fitq::V_FULL>(segs, nseg, rows);
 }
-extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_plain8_4c_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_plain8_4c_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::gdec_plain8_4c_body<tf_fitq::V_ACC>(segs, nseg, rows);
 }
 
 // 33..64 rows (two 32-row halves on neighbouring CTAs).
 #define TF_FITQ_DEC64(NAME, DEC)                                                                                       \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_8(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_8(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_FULL, 4, 4, 2>(segs, nseg, rows);                                 \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_8_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_8_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_ACC, 4, 4, 2>(segs, nseg, rows);                                  \
     }
 TF_FITQ_DEC64(t2, SyAv4f4) TF_FITQ_DEC64(t2p5, SyAvT2p5) TF_FITQ_DEC64(t3, SyAvT3)
@@ -79,10 +80,10 @@ TF_FITQ_DEC64(t6, Fq10T6) TF_FITQ_DEC64(plain8, T8)
 
 // 33..64 rows with each weight tile read once (fitq_dec64.cuh).
 #define TF_FITQ_DEC64P(NAME, DEC)                                                                                      \
-    extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_dec_##NAME##_8p(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_dec_##NAME##_8p(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec64_body<tf_fitq::DEC, tf_fitq::V_FULL>(segs, nseg, rows);                                        \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_##NAME##_8p_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_dec_##NAME##_8p_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec64_body<tf_fitq::DEC, tf_fitq::V_ACC>(segs, nseg, rows);                                         \
     }
 TF_FITQ_DEC64P(t2, SyAv4f4) TF_FITQ_DEC64P(t2p5, SyAvT2p5) TF_FITQ_DEC64P(t3, SyAvT3)
@@ -91,10 +92,10 @@ TF_FITQ_DEC64P(t6, Fq10T6) TF_FITQ_DEC64P(plain8, T8)
 
 // 65..128 rows (four 32-row quarters on neighbouring CTAs).
 #define TF_FITQ_DEC128(NAME, DEC)                                                                                      \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_FULL, 4, 4, 4>(segs, nseg, rows);                                 \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_ACC, 4, 4, 4>(segs, nseg, rows);                                  \
     }
 TF_FITQ_DEC128(t2, SyAv4f4) TF_FITQ_DEC128(t2p5, SyAvT2p5) TF_FITQ_DEC128(t3, SyAvT3)
@@ -103,10 +104,10 @@ TF_FITQ_DEC128(t6, Fq10T6) TF_FITQ_DEC128(plain8, T8)
 
 // 65..128 rows as stream-K shares (fitq_sk.cuh).
 #define TF_FITQ_DEC16K(NAME, DEC)                                                                                      \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16k(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16k(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_sk_body<tf_fitq::DEC, tf_fitq::V_FULL>(segs, nseg, rows);                                        \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16k_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, 1) tf_fitq_dec_##NAME##_16k_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_sk_body<tf_fitq::DEC, tf_fitq::V_ACC>(segs, nseg, rows);                                         \
     }
 TF_FITQ_DEC16K(t2, SyAv4f4) TF_FITQ_DEC16K(t2p5, SyAvT2p5) TF_FITQ_DEC16K(t3, SyAvT3)
@@ -115,7 +116,7 @@ TF_FITQ_DEC16K(t6, Fq10T6) TF_FITQ_DEC16K(plain8, T8)
 
 // Device-built segment tables for routed experts (Kernels.decodeTable).
 #define TF_FITQ_DEC_TABLE(NAME, DEC, MB)                                                                               \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_table_##NAME(const tf_fitq::Seg* __restrict__ segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_table_##NAME(const tf_fitq::Seg* __restrict__ segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_body<tf_fitq::DEC, tf_fitq::V_FULL, 2, 4, 1, MB == 4>(segs, nseg, rows);                        \
     }
 TF_FITQ_DEC_TABLE(t2, SyAv4f4, 4) TF_FITQ_DEC_TABLE(t2p5, SyAvT2p5, 4) TF_FITQ_DEC_TABLE(t3, SyAvT3, 4)
@@ -124,10 +125,10 @@ TF_FITQ_DEC_TABLE(t6, Fq10T6, 2) TF_FITQ_DEC_TABLE(plain8, T8, 2)
 
 // Narrow one-segment launches of fewer 128-row blocks than SMs (fitq_narrow.cuh).
 #define TF_FITQ_NARROW(NAME, DEC, NTX)                                                                                 \
-    extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_narrow_##NAME##_##NTX(const tf_fitq::Seg seg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_narrow_##NAME##_##NTX(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP(); \
         tf_fitq::narrow_body<tf_fitq::DEC, tf_fitq::V_FULL, NTX>(seg, rows);                                           \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_narrow_##NAME##_##NTX##_sums(const tf_fitq::Seg seg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_narrow_##NAME##_##NTX##_sums(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP(); \
         tf_fitq::narrow_body<tf_fitq::DEC, tf_fitq::V_ACC, NTX>(seg, rows);                                            \
     }
 TF_FITQ_NARROW(t2, SyAv4f4, 1) TF_FITQ_NARROW(t2, SyAv4f4, 2)
@@ -137,24 +138,142 @@ TF_FITQ_NARROW(t3p5, Fq10T3p5, 1) TF_FITQ_NARROW(t3p5, Fq10T3p5, 2)
 TF_FITQ_NARROW(t4, Fq10T4, 1) TF_FITQ_NARROW(t4, Fq10T4, 2)
 TF_FITQ_NARROW(t5, Fq10T5, 1) TF_FITQ_NARROW(t5, Fq10T5, 2)
 TF_FITQ_NARROW(t6, Fq10T6, 1) TF_FITQ_NARROW(t6, Fq10T6, 2)
-extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1(const tf_fitq::Seg seg, int rows) {
-    tf_fitq::narrow_body<tf_fitq::T8, tf_fitq::V_FULL, 1>(seg, rows);
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1(const tf_fitq::Seg seg, int rows) { tf_fitq::l2_prefetch_seg<tf_fitq::T8>(seg);
+    tf_fitq::narrow_body<tf_fitq::T8, tf_fitq::V_FULL, 1, false, tf_fitq::NoTail, true>(seg, rows);
 }
-extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1_sums(const tf_fitq::Seg seg, int rows) {
+// M=1 fused rot_256_8 + narrow plain8 (K = 256, the hyper-connection up-projection): every CTA rotates and quantizes
+// the 256 inputs itself into shared memory with rot_row's own code (same bits as tf_fitq_rot_256_8), CTA 0 also stores
+// them to the segment's activation row for any later reader, then the narrow driver reads x from shared memory.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_rot256_narrow_plain8_1(const tf_fitq::Seg seg, const uint16_t* in, const uint32_t* isign) {
+    tf_fitq::l2_prefetch_seg<tf_fitq::T8>(seg); TF_PDL_TOP();
+    __shared__ __align__(16) int8_t s_xq[256];
+    __shared__ float s_amax;
+    __shared__ int s_sum;
+    if (threadIdx.x < 32) tf_fitq::rot_row<8, 256>(0, int(threadIdx.x), 32, in, 256, 256, isign, nullptr, 0, s_xq, 256, &s_amax, &s_sum);
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (threadIdx.x < 16) reinterpret_cast<uint4*>(const_cast<int8_t*>(seg.xq))[threadIdx.x] = reinterpret_cast<const uint4*>(s_xq)[threadIdx.x];
+        if (threadIdx.x == 0) { *const_cast<float*>(seg.xamax) = s_amax; *const_cast<int*>(seg.xsum) = s_sum; }
+    }
+    tf_fitq::Seg s2 = seg;
+    s2.xq = s_xq;
+    s2.xamax = &s_amax;
+    s2.xsum = &s_sum;
+    s2.tok_in = nullptr;
+    tf_fitq::narrow_body<tf_fitq::T8, tf_fitq::V_FULL, 1, true>(s2, 1);
+}
+namespace tf_fitq {
+// bf16 round to nearest even, NaN quieted (tf_wo_round, metal/core/weight_only.h)
+FQ_DEV uint16_t ar_round(float x) {
+    const uint32_t b = f2u(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return uint16_t((b >> 16) | 0x40u);
+    return uint16_t((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+}
+// hc_act_elem_s4_fast(x, injection = 0) of qwen4_hc.cu, op for op (explicit _rn ops: no contraction either way)
+FQ_DEV uint16_t ar_act(uint16_t x) {
+    if (x == 0xbc80u) return 0xbb00u;
+    const float xf = bf2f_bits(x);
+    const float d = bf2f_bits(ar_round(__fmul_rn(xf, 0.25f)));
+    const float e = __expf(-fabsf(d));
+    const float inv = __frcp_rn(__fadd_rn(1.0f, e));
+    const float num = (d < 0.0f) ? __fmul_rn(d, e) : d;
+    return ar_round(__fmul_rn(num, inv));
+}
+// Tail of the hyper-connection down-projection (N = 256, one token): the CTA storing the last 128-row block applies
+// qwen4_hc_act_vec (S = 4, no injection) to the 256 outputs and rotates and quantizes them as tf_fitq_rot_256_8 does
+// (rot_row<8, 256> on one warp, same ops in the same order) into the up-projection's activation row.
+struct ActRot256Tail {
+    static constexpr bool on = true;
+    const uint32_t* isign;
+    int8_t* xq;
+    float* xamax;
+    int* xsum;
+    unsigned* done;
+    uint16_t* y;   // the activated row (hc low), stored too
+    int nblk;
+    FQ_DEV void operator()(const Seg& s, int lane) const { run(s.out, lane); }
+    __device__ __noinline__ void run(const uint16_t* out, int lane) const {
+        __threadfence();
+        unsigned last = 0;
+        if (lane == 0) last = atomicAdd(done, 1u) == unsigned(nblk - 1) ? 1u : 0u;
+        last = __shfl_sync(0xffffffffu, last, 0);
+        if (!last) return;
+        __threadfence();
+        compute(out, lane);
+        if (lane == 0) *done = 0;
+    }
+    __device__ __forceinline__ void compute(const uint16_t* out, int lane) const {
+        const int4 u = ld_cg4(reinterpret_cast<const int*>(out) + 4 * lane);
+        const uint32_t ww[4] = {uint32_t(u.x), uint32_t(u.y), uint32_t(u.z), uint32_t(u.w)};
+        uint32_t aw[4];
+        float x[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t lo = ar_act(uint16_t(ww[i])), hi = ar_act(uint16_t(ww[i] >> 16));
+            aw[i] = uint32_t(lo) | (uint32_t(hi) << 16);
+            x[2 * i] = bf2f_bits(lo);
+            x[2 * i + 1] = u2f(aw[i] & 0xFFFF0000u);
+        }
+        reinterpret_cast<uint4*>(y)[lane] = make_uint4(aw[0], aw[1], aw[2], aw[3]);
+        const int base = 8 * lane;
+        const uint32_t sw = isign[base >> 5] >> (base & 31);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = fneg_if(x[j], (sw >> j) & 1u);
+        fwht_cta<8, 256>(x, lane, 32, lane, nullptr);
+        float m = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { const float a = fabsf(x[j]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
+        m = warp_max(m);
+        const float amax = warp_max(lane < 1 ? m : 0.f);
+        const bool bad = amax == __int_as_float(0x7F800000);
+        if (bad) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = 0.f;
+        }
+        const float sc = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
+        int sum = 0;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(xq + base);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint32_t r[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { r[i] = f2u(fadd(fmul(x[4 * k + i], sc), 12582912.f)); sum += int(int8_t(r[i] & 255u)); }
+            dst[k] = __byte_perm(__byte_perm(r[0], r[1], 0x0040), __byte_perm(r[2], r[3], 0x0040), 0x5410);
+        }
+        sum = warp_isum(sum);
+        const int tot = warp_isum(lane < 1 ? sum : 0);
+        if (lane == 0) {
+            *xamax = bad ? __int_as_float(0x7FFFFFFF) : amax;
+            *xsum = tot;
+        }
+    }
+};
+}  // namespace tf_fitq
+// M=1 narrow plain8 hyper-connection down-projection (N = 256) with the act + rot_256_8 tail: the up-projection then
+// reads its activation row without qwen4_hc_act_vec and tf_fitq_rot_256_8 launches.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1_actrot(const tf_fitq::Seg seg, int rows, const tf_fitq::ActRot256Tail tl) {
+    tf_fitq::l2_prefetch_seg<tf_fitq::T8>(seg); TF_PDL_TOP();
+    tf_fitq::narrow_body<tf_fitq::T8, tf_fitq::V_FULL, 1, false, tf_fitq::ActRot256Tail>(seg, rows, tl);
+}
+// The same act + rot_256_8 as its own one-warp launch after the down-projection (replaces qwen4_hc_act_vec + rot_256_8).
+extern "C" __global__ void __launch_bounds__(32) tf_fitq_hc_act_rot_256(const uint16_t* in, const tf_fitq::ActRot256Tail tl) {
+    TF_PDL_TOP();
+    tl.compute(in, int(threadIdx.x));
+}extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1_sums(const tf_fitq::Seg seg, int rows) { tf_fitq::l2_prefetch_seg<tf_fitq::T8>(seg); TF_PDL_TOP();
     tf_fitq::narrow_body<tf_fitq::T8, tf_fitq::V_ACC, 1>(seg, rows);
 }
 TF_FITQ_NARROW(plain8, T8, 2)
 
-extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_1(const tf_fitq::Seg seg, int rows) {
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_1(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_plain8_q16_body<8, 1>(seg, rows);
 }
-extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_2(const tf_fitq::Seg seg, int rows) {
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_dec_narrow_plain8_q16_w8_2(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_plain8_q16_body<8, 2>(seg, rows);
 }
-extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_1(const tf_fitq::Seg seg, int rows) {
+extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_1(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_plain8_q16_body<16, 1>(seg, rows);
 }
-extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_2(const tf_fitq::Seg seg, int rows) {
+extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_w16_2(const tf_fitq::Seg seg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_plain8_q16_body<16, 2>(seg, rows);
 }
 
@@ -162,7 +281,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_fitq_dec_narrow_plain8_q16_
 TF_FITQ_DEC_U4V(t3p5_4v_mb3, Fq10T3p5U4v, 3)
 
 #define TF_FITQ_DEC_SK_U4V(NAME, DEC, MB)                                                                              \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_sk_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_sk_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, const __grid_constant__ tf_fitq::VsTab vs) { tf_fitq::l2_prefetch_tab<tf_fitq::DEC>(segs, nseg); TF_PDL_TOP(); \
         tf_fitq::gdec_sk_small_body<tf_fitq::DEC, tf_fitq::V_FULL, 1>(segs, nseg, rows, vs);                           \
     }
 TF_FITQ_DEC_SK_U4V(t3p5_4v, Fq10T3p5U4v, 3)
@@ -171,7 +290,7 @@ TF_FITQ_DEC_SK_U4V(t5_4v, Fq10T5U4v, 2)
 TF_FITQ_DEC_SK_U4V(t6_4v, Fq10T6U4v, 2)
 
 #define TF_FITQ_DEC_SK(NAME, DEC, NTX, MB)                                                                             \
-    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_sk_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+    extern "C" __global__ void __launch_bounds__(128, MB) tf_fitq_dec_sk_##NAME(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gdec_sk_small_body<tf_fitq::DEC, tf_fitq::V_FULL, NTX>(segs, nseg, rows);                             \
     }
 TF_FITQ_DEC_SK(t3p5_p3_1, Fq10T3p5P, 1, 3)
@@ -188,10 +307,10 @@ TF_FITQ_DEC_SK(plain8_p3_2, T8, 2, 3)
 TF_FITQ_DEC(plain8_hp, T8Pipe, 2, 2)
 
 // Compact 1-row (1u) plain8 (4 warps x 4 CTAs/SM = 16 warps/SM, 2 KiB SMEM, 0 spills, exact divisor of kt=32/64).
-extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_plain8_u1(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_plain8_u1(const __grid_constant__ tf_fitq::SegTab segs, int nseg) { TF_PDL_TOP();
     tf_fitq::t8_u1_body<4, tf_fitq::V_FULL>(segs, nseg);
 }
-extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_plain8_u1_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_plain8_u1_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg) { TF_PDL_TOP();
     tf_fitq::t8_u1_body<4, tf_fitq::V_ACC>(segs, nseg);
 }
 
@@ -401,23 +520,19 @@ struct DecW3Global<FQ10Code<L_BITS, KS_C, F_BITS, N_NIBBLES, SC, DELTA, P1, U4V_
 };
 
 // Local-SMEM M=1 fused rot_2048 + Warp-Partitioned-N Stream-K t5/t6 (128t, MB=4, ~92 regs vs 220, 0 spills).
-template <class Dec, int K_DIM>
+// PRE: the kernel's programmatic-dependent wait is here, after the CTA's first weight tile is in registers (static
+// weights, never written): its load overlaps the wait and the rotation. The same tiles, the same bits.
+template <class Dec, int K_DIM, bool PRE = false>
 FQ_DEV void rot_sk_fq10p_m1_body(const SegTab& segs, int nseg, const uint16_t* __restrict__ in, const uint32_t* __restrict__ isign) {
     extern __shared__ int4 dec_sm[];
     int8_t* s_xq = reinterpret_cast<int8_t*>(dec_sm);
     float* tmp = reinterpret_cast<float*>(s_xq + K_DIM);
     __shared__ float s_amax, r_mx[4];
     __shared__ int s_sum, r_sum[4];
-    rot_2048_4w_one<K_DIM>(in, isign, s_xq, &s_amax, &s_sum, tmp, r_mx, r_sum);
-    __syncthreads();
-    int* sm = reinterpret_cast<int*>(tmp);
     const int wr = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31, g = lane >> 2, t = lane & 3;
-    const float xamax0 = s_amax;
-    const int xsum0 = s_sum;
     constexpr int WCH = Dec::WORDS / 4;
     int tot = 0;
     for (int i = 0; i < nseg; ++i) tot += (segs.s[i].n128 >> 7) * segs.s[i].kt;
-    if (tot <= 0) return;
     const int ctas = int(gridDim.x), me = int(blockIdx.x);
     auto bnd = [&](int idx) {
         if (idx <= 0) return 0;
@@ -425,12 +540,39 @@ FQ_DEV void rot_sk_fq10p_m1_body(const SegTab& segs, int nseg, const uint16_t* _
         return int((int64_t(idx) * tot) / ctas);
     };
     const int t0 = bnd(me), t1 = bnd(me + 1);
-    if (t0 >= t1 || t0 >= tot) return;
     int si = 0, base = 0;
-    while (si + 1 < nseg && t0 >= base + (segs.s[si].n128 >> 7) * segs.s[si].kt) {
-        base += (segs.s[si].n128 >> 7) * segs.s[si].kt;
-        ++si;
+    if (tot > 0 && t0 < t1 && t0 < tot)
+        while (si + 1 < nseg && t0 >= base + (segs.s[si].n128 >> 7) * segs.s[si].kt) {
+            base += (segs.s[si].n128 >> 7) * segs.s[si].kt;
+            ++si;
+        }
+    DecW3Global<Dec> wpre;
+    bool have_pre = false;
+    if constexpr (PRE) {
+        if (tot > 0 && t0 < t1 && t0 < tot) {
+            const Seg& seg = segs.s[si];
+            const int kt_n = seg.kt, lt = t0 - base, blk = lt / kt_n, a = lt - blk * kt_n;
+            const int seg_end = base + (seg.n128 >> 7) * kt_n, end = t1 < seg_end ? t1 : seg_end;
+            const int b = kt_n < end - base - blk * kt_n ? kt_n : end - base - blk * kt_n;
+            if (a < b) {
+                wpre.load(reinterpret_cast<const uint4*>(seg.w) + size_t(blk) * kt_n * WCH * 32 + lane + size_t(a) * WCH * 32, wr);
+                have_pre = true;
+            }
+        }
+        TF_PDL_TOP();
     }
+    if (tot <= 0 || t0 >= t1 || t0 >= tot) {
+        if constexpr (!PRE) {
+            // the rotation's barriers are whole-CTA: unchanged behaviour (a CTA without work still rotates)
+            rot_2048_4w_one<K_DIM>(in, isign, s_xq, &s_amax, &s_sum, tmp, r_mx, r_sum);
+        }
+        return;
+    }
+    rot_2048_4w_one<K_DIM>(in, isign, s_xq, &s_amax, &s_sum, tmp, r_mx, r_sum);
+    __syncthreads();
+    int* sm = reinterpret_cast<int*>(tmp);
+    const float xamax0 = s_amax;
+    const int xsum0 = s_sum;
     int cur = t0;
     while (cur < t1) {
         const Seg& seg = segs.s[si];
@@ -462,7 +604,13 @@ FQ_DEV void rot_sk_fq10p_m1_body(const SegTab& segs, int nseg, const uint16_t* _
                 }
             };
             if (a < b) {
-                load_t(a, ws[0], bq[0]);
+                if (have_pre) {
+                    ws[0] = wpre;
+                    bq[0] = (g == 0) ? *reinterpret_cast<const uint4*>(xp + a * KSPAN) : make_uint4(0u, 0u, 0u, 0u);
+                    have_pre = false;
+                } else {
+                    load_t(a, ws[0], bq[0]);
+                }
 #pragma unroll 1
                 for (int kt = a; kt < b; kt += 2) {
                     if (kt + 1 < b) load_t(kt + 1, ws[1], bq[1]);
@@ -817,15 +965,24 @@ FQ_DEV void narrow_rot_plain8_m1_body(const Seg& seg, const uint16_t* __restrict
             __syncthreads();
             if (tid == 0) *flag = arrive_acq_rel(seg.cnt + blk, 1u) == unsigned(nks - 1) ? 1u : 0u;
             __syncthreads();
-            if (*flag && w == 0) {
+            if (*flag) {
+                // every warp sums a strided share of the nks partials; warp 0 adds the shares (int32: same bits)
                 int* p0 = seg.acc + at;
-                int4 v = ld_cg4(p0), q = ld_cg4(p0 + slot);
-                for (int k = 2; k < nks; ++k) {
+                int4 pv = make_int4(0, 0, 0, 0);
+                for (int k = w; k < nks; k += NARROW_WARPS) {
                     const int4 r = ld_cg4(p0 + k * slot);
-                    v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
-                    q = r;
+                    pv.x += r.x; pv.y += r.y; pv.z += r.z; pv.w += r.w;
                 }
-                v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                *reinterpret_cast<int4*>(red + w * RSTR + 4 * lane) = pv;
+            }
+            __syncthreads();
+            if (*flag && w == 0) {
+                int4 v = *reinterpret_cast<const int4*>(red + 4 * lane);
+#pragma unroll
+                for (int j = 1; j < NARROW_WARPS; ++j) {
+                    const int4 r = *reinterpret_cast<const int4*>(red + j * RSTR + 4 * lane);
+                    v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
+                }
                 const int row0 = blk * 128 + 4 * lane;
                 const float cx = fmul(seg.c, i2f(xsum0)), mg = fmul(xamax0, seg.g);
                 epi_a8_rows(seg, 0, row0, epi_scales(seg, row0), cx, mg, lane, v);
@@ -839,42 +996,56 @@ FQ_DEV void narrow_rot_plain8_m1_body(const Seg& seg, const uint16_t* __restrict
 }  // namespace tf_fitq
 
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_dec_rot_sk_plain8_u1(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::T8>(segs, nseg); TF_PDL_TOP();
     tf_fitq::rot_sk_t8_u1_body(segs, nseg, in, isign);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t5_m1_2k(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) {
-    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T5P, 2048>(segs, nseg, in, isign);
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T5P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T5P, 2048, true>(segs, nseg, in, isign);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t4_m1_2k(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T4P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T4P, 2048, true>(segs, nseg, in, isign);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t6_m1_2k(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) {
-    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T6P, 2048>(segs, nseg, in, isign);
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T6P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T6P, 2048, true>(segs, nseg, in, isign);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t4_m1_4k(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T4P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T4P, 4096, true>(segs, nseg, in, isign);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t5_m1_4k(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T5P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T5P, 4096, true>(segs, nseg, in, isign);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_sk_t6_m1_4k(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) {
-    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T6P, 4096>(segs, nseg, in, isign);
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::Fq10T6P>(segs, nseg);
+    tf_fitq::rot_sk_fq10p_m1_body<tf_fitq::Fq10T6P, 4096, true>(segs, nseg, in, isign);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_rot_u1_plain8_2k(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_tab<tf_fitq::T8>(segs, nseg); TF_PDL_TOP();
     tf_fitq::rot_u1_plain8_2k_body(segs, nseg, in, isign);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t5_1(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T5, 1>(segs, nseg, rows);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t5_2(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T5, 2>(segs, nseg, rows);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t6_1(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T6, 1>(segs, nseg, rows);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t6_2(
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T6, 2>(segs, nseg, rows);
 }
 extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_rot_narrow_plain8_m1(
-        const tf_fitq::Seg seg, const uint16_t* in, const uint32_t* isign) {
+        const tf_fitq::Seg seg, const uint16_t* in, const uint32_t* isign) { tf_fitq::l2_prefetch_seg<tf_fitq::T8>(seg); TF_PDL_TOP();
     tf_fitq::narrow_rot_plain8_m1_body(seg, in, isign);
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

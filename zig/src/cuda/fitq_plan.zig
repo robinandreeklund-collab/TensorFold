@@ -1,5 +1,6 @@
 //! FITQ 1.0 A8 kernels' host side without a device: code types, kernel-order sizes, segment table, and split plans.
 const std = @import("std");
+const platform = @import("sys");
 
 /// The eight FITQ 1.0 matrix encodings decoded by the CUDA kernels (SPEC §6.1, §6.4-6.6, plus plain8).
 pub const Code = enum(u8) {
@@ -322,7 +323,10 @@ pub fn segment(m: Matrix, x: Rows, o: Out) Error!Seg {
 pub fn split(s: *Seg, sms: u32, force: u32) void {
     const kt: u32 = @intCast(s.kt);
     const nb: u32 = @intCast(@divExact(s.n128, 128));
-    var nks: u32 = @max(1, @min((2 * sms + nb - 1) / nb, kt / (8 * decode_warps)));
+    // 170-SM cards: fill two units an SM without a second wave (each warp keeps >= 2 k-tiles); bits never depend on it
+    const per_warp: u32 = if (platform.c.getenv("TF_FITQ_SPLIT_OLD") != null) 8 else 2;
+    const fill: u32 = if (per_warp == 8) (2 * sms + nb - 1) / nb else @max(1, (2 * sms) / nb);
+    var nks: u32 = @max(1, @min(fill, kt / (per_warp * decode_warps)));
     if (force > 0) nks = @max(1, @min(force, if (kt / decode_warps > 0) kt / decode_warps else 1));
     const kts = (kt + nks - 1) / nks;
     s.kts = @intCast(kts);
@@ -438,7 +442,8 @@ pub fn narrowSplitsUpTo(kt: u32, nb: u32, ctas: u32, code: Code, most: u32) u32 
 
 /// Upper bound on narrow-driver splits for `nb` blocks on `ctas` CTAs.
 pub fn narrowSplitsMost(kt: u32, nb: u32, ctas: u32) u32 {
-    return @max(1, @min(2 * ctas / nb, kt / narrow_half_kts));
+    const hk: u32 = if (platform.c.getenv("TF_NARROW_HALF_KTS")) |v| (std.fmt.parseInt(u32, std.mem.span(v), 10) catch narrow_half_kts) else narrow_half_kts;
+    return @max(1, @min(2 * ctas / nb, kt / @max(1, hk)));
 }
 
 /// plan() for the narrow driver on `ctas` CTAs.

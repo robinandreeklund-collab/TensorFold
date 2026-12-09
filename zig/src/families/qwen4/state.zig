@@ -35,6 +35,11 @@ pub fn State(comptime B: type) type {
         pending_tokens: [16]u32 = @splat(0),
         pos: usize = 0,
         base_pos: usize = 0,
+        /// The stream's image positions (engine.setMedia): its block's device address, and its 1-based slot; 0: text.
+        media_ptr: u64 = 0,
+        media: u32 = 0,
+        media_n: usize = 0,
+        media_delta: i32 = 0,
         rows: usize = 0,
         phase: Phase = .empty,
         base_valid: bool = false,
@@ -129,6 +134,10 @@ pub fn State(comptime B: type) type {
             }
             s.pos = 0;
             s.base_pos = 0;
+            s.media_ptr = 0;
+            s.media = 0;
+            s.media_n = 0;
+            s.media_delta = 0;
             s.rows = 0;
             s.base_valid = false;
             s.backup_slot = null;

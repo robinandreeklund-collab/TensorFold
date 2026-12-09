@@ -74,6 +74,26 @@ struct SegTab {
     FQ_DEV const Seg& operator[](int i) const { return s[i]; }
 };
 
+
+// Programmatic dependent launch: before griddepcontrol.wait a kernel may pull its (never-written) weights into L2
+// while the previous kernel still runs. The CTAs split the bytes evenly; ranges above the cap are left alone (lm_head).
+constexpr size_t PDL_PREFETCH_CAP = size_t(24) << 20;
+FQ_DEV void l2_prefetch_slice(const void* base, size_t bytes) {
+    if (base == nullptr || bytes == 0 || bytes > PDL_PREFETCH_CAP) return;
+    const size_t lines = (bytes + 127) >> 7;
+    const size_t per = (lines + gridDim.x * gridDim.y - 1) / (gridDim.x * gridDim.y);
+    const size_t l0 = size_t(blockIdx.y * gridDim.x + blockIdx.x) * per;
+    const size_t l1 = l0 + per < lines ? l0 + per : lines;
+    const char* p = static_cast<const char*>(base);
+    for (size_t l = l0 + threadIdx.x; l < l1; l += blockDim.x) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + (l << 7)));
+}
+template <class Dec> FQ_DEV void l2_prefetch_seg(const Seg& s) {
+    l2_prefetch_slice(s.w, size_t(s.n128 >> 7) * size_t(s.kt) * size_t(Dec::WORDS) * 128);
+}
+template <class Dec> FQ_DEV void l2_prefetch_tab(const SegTab& t, int nseg) {
+    for (int i = 0; i < nseg && i < SEG_TAB; ++i) l2_prefetch_seg<Dec>(t.s[i]);
+}
+
 // A8 epilogue z = (float(acc) - c float(xsum)) (xamax g s_row): one function for decode, prompt and the CPU mirror.
 FQ_DEV float epi_z(int acc, float cx, float mg, uint16_t srow) { return fmul(fsub(i2f(acc), cx), fmul(mg, h2f_bits(srow))); }
 

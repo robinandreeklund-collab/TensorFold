@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // FITQ 1.0 mixed-code routed experts (fitq_moe.zig Mix): compact 1D chunked decode, fused 1-row, single-launch verify.
 #include "qwen35_inputs.cuh"
 #include "fitq_mix_plan.cuh"
@@ -405,111 +406,113 @@ __device__ __forceinline__ void run_v10(const MoePlan& p, const MoeSide& m, floa
 #define TF_FITQ_MIX_LB __launch_bounds__(32 * tf_fitq::GX_WARPS, 2)
 #define TF_FITQ_MIX_LB3 __launch_bounds__(32 * tf_fitq::GX_WARPS, 3)
 
-extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_gum10(MoePlan p, MoeSide gu, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_gum10(MoePlan p, MoeSide gu, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_1d<false>(p, gu, nullptr, 0, mx, chunk);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_gum10_p(MoePlan p, MoeSide gu, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_gum10_p(MoePlan p, MoeSide gu, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_1d<false, true>(p, gu, nullptr, 0, mx, chunk);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_dnm10(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_dnm10(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_1d<true>(p, dn, y, ldy, mx, chunk);
 }
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_gumf10_f512(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_gumf10_f512(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f) { TF_PDL_TOP();
     mix10::run_fed<false, 512, tf_fitq::GX_WARPS>(p, gu, nullptr, 0, mx, f);
 }
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WIDE_WARPS) tf_fitq_moe_gum810_f512(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WIDE_WARPS) tf_fitq_moe_gum810_f512(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f) { TF_PDL_TOP();
     mix10::run_fed<false, 512, tf_fitq::GX_WIDE_WARPS>(p, gu, nullptr, 0, mx, f);
 }
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f) { TF_PDL_TOP();
     mix10::run_fed<true, 128, tf_fitq::GX_WARPS>(p, dn, y, ldy, mx, f);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_guvm10(MoePlan p, MoeSide gu, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_guvm10(MoePlan p, MoeSide gu, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_v10<false>(p, gu, nullptr, 0, mx, chunk);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_dnvm10(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB tf_fitq_moe_dnvm10(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_v10<true>(p, dn, y, ldy, mx, chunk);
 }
 
 // Pipelined lean single-unit mixed decode/verify, self-plan decode, and 1-row down projection kernels.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_mix_plan(MoePlan p, const uint8_t* gu_of, int ngu, const uint8_t* dn_of,
-                                                                       int ndn, unsigned* out_items, int* out_counts, int stride) {
+                                                                       int ndn, unsigned* out_items, int* out_counts, int stride) { TF_PDL_TOP();
     mix10::run_mix_plan(p, gu_of, ngu, dn_of, ndn, out_items, out_counts, stride);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_gu10_l3(MoePlan p, MoeSide gu, MoeMix mx, const unsigned* items, const int* gcnt, int stride) {
+extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_gu10_l3(MoePlan p, MoeSide gu, MoeMix mx, const unsigned* items, const int* gcnt, int stride) { TF_PDL_TOP();
     mix10::run_lean_u1<false>(p, gu, nullptr, 0, mx, items, gcnt, stride);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_dn10_l3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, const unsigned* items, const int* gcnt, int stride) {
+extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_dn10_l3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, const unsigned* items, const int* gcnt, int stride) { TF_PDL_TOP();
     mix10::run_lean_u1<true>(p, dn, y, ldy, mx, items, gcnt, stride);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_gum10_l3(MoePlan p, MoeSide gu, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_gum10_l3(MoePlan p, MoeSide gu, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_1d<false>(p, gu, nullptr, 0, mx, chunk);
 }
-extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_dnm10_l3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) {
+extern "C" __global__ void TF_FITQ_MIX_LB3 tf_fitq_moe_dnm10_l3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int chunk) { TF_PDL_TOP();
     mix10::run_1d<true>(p, dn, y, ldy, mx, chunk);
 }
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128_p(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128_p(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f) { TF_PDL_TOP();
     mix10::run_fed<true, 128, tf_fitq::GX_WARPS, true>(p, dn, y, ldy, mx, f);
 }
-extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128_sc(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, float gc, float uc) {
+extern "C" __global__ void __launch_bounds__(32 * tf_fitq::GX_WARPS, 2) tf_fitq_moe_dnmf10_f128_sc(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, float gc, float uc) { TF_PDL_TOP();
     mix10::run_fed<true, 128, tf_fitq::GX_WARPS, true, 2>(p, dn, y, ldy, mx, f, gc, uc);
 }
 
 // Self-plan mixed MoE kernels: fused self-plan+mix_plan (<= 96 pairs) and parallel prefill mix_tables.
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_mix_selfplan(MoePlan p, const uint8_t* gu_of, int ngu, const uint8_t* dn_of,
-                                                                           int ndn, unsigned* out_items, int* out_counts, int stride) {
+                                                                           int ndn, unsigned* out_items, int* out_counts, int stride) { TF_PDL_TOP();
     mix10::run_mix_selfplan(p, gu_of, ngu, dn_of, ndn, out_items, out_counts, stride);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_mix_tables(MoePlan p, MoeSide gu, MoeSide dn, const uint8_t* gu_of, int ngu,
                                                                          const uint8_t* dn_of, int ndn, tf_fitq::Seg* segs_gu_mix,
-                                                                         tf_fitq::Seg* segs_dn_mix, int seg_stride) {
+                                                                         tf_fitq::Seg* segs_dn_mix, int seg_stride) { TF_PDL_TOP();
     mix10::run_mix_tables(p, gu, dn, gu_of, ngu, dn_of, ndn, segs_gu_mix, segs_dn_mix, seg_stride);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_tables(MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
-                                                                         uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+                                                                         uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) { TF_PDL_TOP();
     mix10::run_pre_tables(p, gu, dn, mx_gu, mx_dn, codes_gu, codes_dn, live_out);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_pre_tables_split(MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
-                                                                               uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+                                                                               uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) { TF_PDL_TOP();
     mix10::run_pre_tables_split(p, gu, dn, mx_gu, mx_dn, codes_gu, codes_dn, live_out);
 }
 
 // Zero-plan direct and inline-fed single-row routed MoE kernels (all 8 codes, <= 7 KiB SMEM).
-extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_w4p2_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_w4p2_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<false, 4, true>(p, gu, nullptr, 0, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_w4p2_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(128, 2) tf_fitq_moe_u1_w4p2_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<true, 4, true>(p, dn, y, ldy, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1_w6o2_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1_w6o2_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<false, 6, false>(p, gu, nullptr, 0, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1_w6o2_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1_w6o2_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<true, 6, false>(p, dn, y, ldy, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1_w4o3_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1_w4o3_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<false, 4, false>(p, gu, nullptr, 0, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1_w4o3_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1_w4o3_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<true, 4, false>(p, dn, y, ldy, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_w8p1_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_w8p1_gu(MoePlan p, MoeSide gu, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<false, 8, true>(p, gu, nullptr, 0, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_w8p1_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1_w8p1_dn(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_direct<true, 8, true>(p, dn, y, ldy, mx, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_gu_w6o2(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_gu_w6o2(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_fed<false, 6, false, 512, 0>(p, gu, nullptr, 0, mx, f, 0.f, 0.f, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1f_gu_w8p1(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_moe_u1f_gu_w8p1(MoePlan p, MoeSide gu, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_fed<false, 8, true, 512, 0>(p, gu, nullptr, 0, mx, f, 0.f, 0.f, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1f_dn_w4o3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_moe_u1f_dn_w4o3(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_fed<true, 4, false, 128, 1>(p, dn, y, ldy, mx, f, 0.f, 0.f, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_dn_w6o2(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_dn_w6o2(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_fed<true, 6, false, 128, 1>(p, dn, y, ldy, mx, f, 0.f, 0.f, topk, sc);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_dn_sc_w6o2(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, float gc, float uc, int topk, int sc) {
+extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_moe_u1f_dn_sc_w6o2(MoePlan p, MoeSide dn, float* y, int ldy, MoeMix mx, tf_fitq::GxFeed f, float gc, float uc, int topk, int sc) { TF_PDL_TOP();
     mix10::run_u1_fed<true, 6, false, 128, 2>(p, dn, y, ldy, mx, f, gc, uc, topk, sc);
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

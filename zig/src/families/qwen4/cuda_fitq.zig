@@ -699,6 +699,21 @@ pub fn Engine(comptime C: type) type {
             try self.runDense(stream, index, in_addr, &.{out_addr}, &.{@intCast(y.width)}, @intCast(x.rows));
         }
 
+        /// One token: hc.down (index `down`, x -> mid) with the act + rot_256_8 tail (mid -> low, the producer row),
+        /// then hc.up (index `up`, low -> y) on that row. False when not fused (nothing launched).
+        pub fn projectDownActUp(self: *const Self, stream: C.Stream, down: u32, up: u32, x: anytype, mid: anytype, low: anytype, y: anytype) !bool {
+            if (x.rows != 1 or mid.rows != 1 or low.rows != 1 or y.rows != 1 or mid.width != 256 or low.width != 256) return false;
+            const td = self.kit.at(down);
+            const tu = self.kit.at(up);
+            const in_addr = try x.buffer.at(x.offset);
+            const mid_addr = try mid.buffer.at(mid.offset);
+            const low_addr = try low.buffer.at(low.offset);
+            if (!try self.kit.runDownActRot(stream, &self.kernels, td, in_addr, mid_addr, @intCast(mid.width), tu, low_addr)) return false;
+            const out_addr = try y.buffer.at(y.offset);
+            try self.kit.runFed(stream, &self.kernels, &tu.l[0], &.{out_addr}, &.{@intCast(y.width)}, 1);
+            return true;
+        }
+
         pub fn hasPair(self: *const Self, idx0: u32, idx1: u32) bool {
             return self.pair_map.contains(pairKey(idx0, idx1));
         }

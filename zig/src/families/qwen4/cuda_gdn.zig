@@ -217,6 +217,7 @@ pub fn Kernels(comptime cuda: type) type {
         fused_hk_lanes_1: ?cuda.Function = null,
         fused_hk_lanes_1_512: ?cuda.Function = null,
         fused_hk_lanes_1_split: ?cuda.Function = null,
+        fused_hk_lanes_1_splitx: ?cuda.Function = null, // bit-exact split-V of fused_hk_lanes_1_512 (TF_GDN_SPLITX=0/2/4)
         fused_lanes_multi: ?cuda.Function = null,
         fused_lanes_multi_split: ?cuda.Function = null,
         lanes_front: ?cuda.Function = null,
@@ -273,6 +274,7 @@ pub fn Kernels(comptime cuda: type) type {
                     out.fused_hk_lanes_1 = fm.function("qwen4_gdn_fused_hk_lanes_1") catch null;
                     out.fused_hk_lanes_1_512 = fm.function("qwen4_gdn_fused_hk_lanes_1_512") catch null;
                     out.fused_hk_lanes_1_split = fm.function("qwen4_gdn_fused_hk_lanes_1_split") catch null;
+                    out.fused_hk_lanes_1_splitx = fm.function("qwen4_gdn_fused_hk_lanes_1_splitx") catch null;
                     out.fused_lanes_multi = fm.function("qwen4_gdn_fused_lanes_multi") catch null;
                     out.fused_lanes_multi_split = fm.function("qwen4_gdn_fused_lanes_multi_split") catch null;
                     out.lanes_front = fm.function("qwen4_gdn_lanes_front") catch null;
@@ -360,6 +362,28 @@ pub fn Kernels(comptime cuda: type) type {
             if (num_lanes == 0 or batch_max_rows == 0 or batch_max_rows > 4096) return error.Qwen4GdnShape;
             if (batch_max_rows == 1) {
                 const use_256 = num_lanes * p.values * 2 >= self.sms;
+                // few lanes: the 512-thread kernel fills only values * lanes CTAs; the split-V twin spreads each head's
+                // rows over sv CTAs and finishes the norm in the 512's order (same bits)
+                if (!use_256) if (self.fused_hk_lanes_1_splitx) |f_sx| if (self.lanes_ws) |ws| if (self.split_done_ws) |done| sx: {
+                    const sv: u32 = if (std.c.getenv("TF_GDN_SPLITX")) |v| (if (std.mem.eql(u8, std.mem.span(v), "0")) 0 else if (std.mem.eql(u8, std.mem.span(v), "2")) 2 else 4) else 0;
+                    if (sv == 0 or num_lanes * p.values * 4 > done.len or num_lanes * p.values * 128 * 2 > ws.len) break :sx;
+                    var a: cuda.Args = .{};
+                    a.add(lanes_dev_ptr);
+                    a.add(@as(u64, @intCast(cw.address)));
+                    a.add(@as(u64, @intCast(a_log.address)));
+                    a.add(@as(u64, @intCast(dt_bias.address)));
+                    a.add(@as(u64, @intCast(norm_w.address)));
+                    a.add(p.eps);
+                    a.add(ws.ptr);
+                    a.add(done.ptr);
+                    a.add(@as(c_int, @intCast(sv)));
+                    a.add(@as(c_int, @intCast(p.keys)));
+                    a.add(@as(c_int, @intCast(p.values)));
+                    a.add(@as(c_int, @backingInt(p.gate)));
+                    a.add(@as(c_int, p.weight_flags));
+                    try cuda.launch.launch(f_sx, .{ .grid = .{ .x = @intCast(p.values), .y = sv, .z = @intCast(num_lanes) }, .block = .{ .x = 256 } }, stream, &a);
+                    return;
+                };
                 const f_opt = if (use_256) self.fused_hk_lanes_1 else (self.fused_hk_lanes_1_512 orelse self.fused_hk_lanes_1);
                 if (f_opt) |f_fused| {
                     const blk: u32 = if (!use_256 and self.fused_hk_lanes_1_512 != null) 512 else 256;

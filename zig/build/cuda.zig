@@ -259,6 +259,21 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     }) });
     exe.root_module.addOptions("build_options", build_options);
     _ = @import("server.zig").addTo(b, exe.root_module, target, http_opt);
+    // tvillingen: samma server som DLL (zig/src/server/lib_main.zig, tf_main), för att köra i röstens process
+    if (install_native) {
+        const dll = b.addLibrary(.{ .name = "tensorfold", .linkage = .dynamic, .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/src/server/lib_main.zig"),
+            .target = target,
+            .optimize = http_opt,
+            .link_libc = true,
+            .strip = strip,
+            .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "engine_api", .module = m.api }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "template", .module = template }, .{ .name = "native_engines", .module = m.engines }, .{ .name = "living", .module = living }, .{ .name = "checkpoint_cli", .module = checkpointCli(b, target, http_opt, null, m.engines, core) } },
+        }) });
+        dll.root_module.addOptions("build_options", build_options);
+        _ = @import("server.zig").addTo(b, dll.root_module, target, http_opt);
+        const install_dll = b.addInstallArtifact(dll, .{ .dest_dir = .{ .override = .{ .custom = "native/bin" } } });
+        b.step("native-dll", "tensorfold.dll (tf_main) into zig-out/native/bin").dependOn(&install_dll.step);
+    }
     if (!install_native) {
         exe.root_module.strip = true;
         return exe;

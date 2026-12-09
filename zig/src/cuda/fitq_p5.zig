@@ -51,10 +51,19 @@ pub const Kernels = struct {
     rot_multi_512_fn: Function = undefined,
     rot_2048_16_4k_fn: Function = undefined,
     rot_narrow_plain8_m1_fn: Function = undefined,
+    rot256_narrow_plain8_fn: ?Function = null,
+    narrow_actrot_fn: ?Function = null,
+    act_rot_256_fn: ?Function = null,
     rot_narrow_plain8_m1_grid: u32 = 0,
     rot_sk_plain8_u1_fn: Function = undefined,
     rot_sk_plain8_u1_grid: u32 = 0,
     rot_sk_t5_m1_2k_fn: Function = undefined,
+    rot_sk_t4_m1_2k_fn: ?Function = null,
+    rot_sk_t4_m1_2k_grid: u32 = 0,
+    rot_sk_t4_m1_4k_fn: ?Function = null,
+    rot_sk_t4_m1_4k_grid: u32 = 0,
+    rot_sk_t5_m1_4k_fn: ?Function = null,
+    rot_sk_t5_m1_4k_grid: u32 = 0,
     rot_sk_t5_m1_2k_grid: u32 = 0,
     rot_sk_t6_m1_2k_fn: Function = undefined,
     rot_sk_t6_m1_2k_grid: u32 = 0,
@@ -83,12 +92,21 @@ pub const Kernels = struct {
         p.rot_2048_16_4k_fn = try rot_mod.function("tf_fitq_rot_2048_16_4k");
 
         p.rot_narrow_plain8_m1_fn = try dec_mod.function("tf_fitq_dec_rot_narrow_plain8_m1");
+        p.rot256_narrow_plain8_fn = dec_mod.function("tf_fitq_dec_rot256_narrow_plain8_1") catch null;
+        p.narrow_actrot_fn = dec_mod.function("tf_fitq_dec_narrow_plain8_1_actrot") catch null;
+        p.act_rot_256_fn = dec_mod.function("tf_fitq_hc_act_rot_256") catch null;
         p.rot_narrow_plain8_m1_grid = sms * @max(try p.rot_narrow_plain8_m1_fn.occupancy(narrow_threads, rot_narrow_m1_smem), 1);
 
         p.rot_sk_plain8_u1_fn = try dec_mod.function("tf_fitq_dec_rot_sk_plain8_u1");
         p.rot_sk_plain8_u1_grid = sms * @max(try p.rot_sk_plain8_u1_fn.occupancy(dec_threads, rot_sk_2k_smem), 1);
 
         p.rot_sk_t5_m1_2k_fn = try dec_mod.function("tf_fitq_dec_rot_sk_t5_m1_2k");
+        p.rot_sk_t4_m1_2k_fn = dec_mod.function("tf_fitq_dec_rot_sk_t4_m1_2k") catch null;
+        if (p.rot_sk_t4_m1_2k_fn) |f4| p.rot_sk_t4_m1_2k_grid = sms * @max(try f4.occupancy(dec_threads, rot_sk_2k_smem), 1);
+        p.rot_sk_t4_m1_4k_fn = dec_mod.function("tf_fitq_dec_rot_sk_t4_m1_4k") catch null;
+        if (p.rot_sk_t4_m1_4k_fn) |f| p.rot_sk_t4_m1_4k_grid = sms * @max(try f.occupancy(dec_threads, rot_sk_4k_smem), 1);
+        p.rot_sk_t5_m1_4k_fn = dec_mod.function("tf_fitq_dec_rot_sk_t5_m1_4k") catch null;
+        if (p.rot_sk_t5_m1_4k_fn) |f| p.rot_sk_t5_m1_4k_grid = sms * @max(try f.occupancy(dec_threads, rot_sk_4k_smem), 1);
         p.rot_sk_t5_m1_2k_grid = sms * @max(try p.rot_sk_t5_m1_2k_fn.occupancy(dec_threads, rot_sk_2k_smem), 1);
 
         p.rot_sk_t6_m1_2k_fn = try dec_mod.function("tf_fitq_dec_rot_sk_t6_m1_2k");
@@ -155,6 +173,46 @@ pub const Kernels = struct {
         return true;
     }
 
+    /// M=1 fused rot_256_8 + narrow plain8 at K = 256 (the hyper-connection up-projection): one launch instead of two,
+    /// every CTA quantizes the 256 inputs itself with rot_row's code (same bits).
+    pub fn tryLaunchRot256NarrowPlain8(p: *const Kernels, s: Stream, seg: Seg, in: u64, isign: u64) !bool {
+        const f = p.rot256_narrow_plain8_fn orelse return false;
+        if (seg.kt != 4 or isign == 0 or in % 16 != 0 or seg.tok_in != 0) return false;
+        // measured no faster than rot_256_8 + narrow under programmatic dependent launches (the rotation stays on the
+        // critical path either way), so it is opt-in: TF_FUSE_ROT256=1
+        const fuse_on = if (@import("sys").c.getenv("TF_FUSE_ROT256")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (!fuse_on) return false;
+        var a: launch.Args = .{};
+        inline for (.{ seg, in, isign }) |v| a.add(v);
+        try launch.launch(f, .{ .grid = .{ .x = p.sms, .y = 1, .z = 1 }, .block = .{ .x = narrow_threads }, .shared = host.narrow_warps * 8 * 128 * 4 + 16 }, s, &a);
+        return true;
+    }
+
+    /// The hyper-connection down-projection's tail (tf_fitq_dec_narrow_plain8_1_actrot): qwen4_hc_act_vec and
+    /// tf_fitq_rot_256_8 of the up-projection run in the down launch's last CTA. TF_HC_ACTROT=0 turns it off.
+    pub const ActRot = extern struct { isign: u64, xq: u64, xamax: u64, xsum: u64, done: u64, y: u64, nblk: i32, pad: i32 = 0 };
+    /// 0 (default): off; 1: the tail in the down launch; 2: one one-warp act + rotation launch after it. Both measured
+    /// slower than qwen4_hc_act_vec + rot_256_8 under PDL (246 and 252 vs 254 tok/s), so they are opt-in.
+    pub fn actRotMode(p: *const Kernels) u8 {
+        const v: []const u8 = if (@import("sys").c.getenv("TF_HC_ACTROT")) |e| std.mem.span(e) else "0";
+        const m: u8 = if (std.mem.eql(u8, v, "0")) 0 else if (std.mem.eql(u8, v, "1")) 1 else 2;
+        if (m == 1 and p.narrow_actrot_fn == null) return 0;
+        if (m == 2 and p.act_rot_256_fn == null) return 0;
+        return m;
+    }
+    pub fn launchActRot256(p: *const Kernels, s: Stream, in: u64, ar: ActRot) !void {
+        const f = p.act_rot_256_fn orelse return error.FitqShape;
+        var a: launch.Args = .{};
+        inline for (.{ in, ar }) |v| a.add(v);
+        try launch.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 }, .shared = 0 }, s, &a);
+    }
+    pub fn launchNarrowActRot(p: *const Kernels, s: Stream, seg: Seg, ar: ActRot) !void {
+        const f = p.narrow_actrot_fn orelse return error.FitqShape;
+        var a: launch.Args = .{};
+        inline for (.{ seg, @as(i32, 1), ar }) |v| a.add(v);
+        try launch.launch(f, .{ .grid = .{ .x = p.sms, .y = 1, .z = 1 }, .block = .{ .x = narrow_threads }, .shared = host.narrow_warps * 8 * 128 * 4 + 16 }, s, &a);
+    }
+
     /// 16-row eighth-block narrow_plain8 (nks=1, zero global Split-K, zero atomics, 0-bit exact!).
     /// Measured 1.25x-1.66x faster on [2048,4096] o_proj and 1.25x-2.14x faster on [2048,2048] / [4096,2048].
     pub fn tryLaunchNarrowPlain8Q16(p: *const Kernels, s: Stream, seg: Seg, rows: u32, t: usize) !bool {
@@ -191,7 +249,15 @@ pub const Kernels = struct {
         const kt = segs[0].kt;
         const nb = segBlocks(segs);
         if (nb == 0 or nb > 2 * p.sms) return false;
-        const fn_, const max_grid, const sh = if (code == .t5 and kt == 32)
+        // t4 at K 2048 takes the same fused rotation + split-K body (Fq10T4P reads the t4 words as they are); TF_ROT_SK_T4=0: off
+        const t4_ok = p.rot_sk_t4_m1_2k_fn != null and if (@import("sys").c.getenv("TF_ROT_SK_T4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const fn_, const max_grid, const sh = if (code == .t4 and kt == 32 and t4_ok)
+            .{ p.rot_sk_t4_m1_2k_fn.?, p.rot_sk_t4_m1_2k_grid, rot_sk_2k_smem }
+        else if (code == .t4 and kt == 64 and t4_ok and p.rot_sk_t4_m1_4k_fn != null)
+            .{ p.rot_sk_t4_m1_4k_fn.?, p.rot_sk_t4_m1_4k_grid, rot_sk_4k_smem }
+        else if (code == .t5 and kt == 64 and t4_ok and p.rot_sk_t5_m1_4k_fn != null)
+            .{ p.rot_sk_t5_m1_4k_fn.?, p.rot_sk_t5_m1_4k_grid, rot_sk_4k_smem }
+        else if (code == .t5 and kt == 32)
             .{ p.rot_sk_t5_m1_2k_fn, p.rot_sk_t5_m1_2k_grid, rot_sk_2k_smem }
         else if (code == .t6 and kt == 32)
             .{ p.rot_sk_t6_m1_2k_fn, p.rot_sk_t6_m1_2k_grid, rot_sk_2k_smem }

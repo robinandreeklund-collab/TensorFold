@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // Shared hyper-connection activation, pointwise, dense activation, and fused/vectorized 4-stream HC kernels;
 // the original Flash Next image remains unchanged.
 #include "common/glue_math.cuh"
@@ -35,7 +36,7 @@ __device__ __forceinline__ void hc_run(const unsigned short* x,unsigned short* o
     out[i]=bits;
 }
 #define TF_HC_KERNEL(NAME,CONTROL) \
-extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned short* x,unsigned short* out,int rows,int cols,int streams,int injection,int repeat) {hc_run<CONTROL>(x,out,rows,cols,streams,injection,repeat);}
+extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned short* x,unsigned short* out,int rows,int cols,int streams,int injection,int repeat) { TF_PDL_TOP();hc_run<CONTROL>(x,out,rows,cols,streams,injection,repeat);}
 TF_HC_KERNEL(qwen4_hc_activation,0)
 TF_HC_KERNEL(qwen4_hc_activation_bad_nan,1)
 TF_HC_KERNEL(qwen4_hc_activation_bad_repeat,2)
@@ -96,7 +97,7 @@ __device__ __forceinline__ void hc_pointwise(const unsigned short* x,const unsig
     out[i]=bits;
 }
 #define TF_HC_POINTWISE(NAME,CONTROL) \
-extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned short* x,const unsigned short* branch,const unsigned short* gate,unsigned short* out,int rows,int hidden,int streams,int op,int round_mid,int gate_stride,int gate_dim,int repeat) {hc_pointwise<CONTROL>(x,branch,gate,out,rows,hidden,streams,op,round_mid,gate_stride,gate_dim,repeat);}
+extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned short* x,const unsigned short* branch,const unsigned short* gate,unsigned short* out,int rows,int hidden,int streams,int op,int round_mid,int gate_stride,int gate_dim,int repeat) { TF_PDL_TOP();hc_pointwise<CONTROL>(x,branch,gate,out,rows,hidden,streams,op,round_mid,gate_stride,gate_dim,repeat);}
 TF_HC_POINTWISE(qwen4_hc_pointwise,0)
 TF_HC_POINTWISE(qwen4_hc_pointwise_bad_nan,1)
 TF_HC_POINTWISE(qwen4_hc_pointwise_bad_repeat,2)
@@ -189,7 +190,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_norm_single(
     const __nv_bfloat16* __restrict__ H,
     const float* __restrict__ SCALE,
     __nv_bfloat16* __restrict__ OUT,
-    float eps, int D, int S) {
+    float eps, int D, int S) { TF_PDL_TOP();
     __shared__ float red[8];
     const int r = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
     const size_t base = (static_cast<size_t>(r) * S + s) * D;
@@ -279,7 +280,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_mix_vec(
     const __nv_bfloat16* __restrict__ UP,
     const __nv_bfloat16* __restrict__ NORMED,
     __nv_bfloat16* __restrict__ MIXED,
-    int D, int S) {
+    int D, int S) { TF_PDL_TOP();
     const int r = blockIdx.x;
     const int tid_row = blockIdx.y * blockDim.x + threadIdx.x;
     const int t_row = gridDim.y * blockDim.x;
@@ -449,7 +450,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_vec(
     const __nv_bfloat16* __restrict__ BRANCH,
     const __nv_bfloat16* __restrict__ GATE,
     __nv_bfloat16* __restrict__ OUT,
-    int D, int S, int round_mid) {
+    int D, int S, int round_mid) { TF_PDL_TOP();
     const int r = blockIdx.x;
     const int tid_row = blockIdx.y * blockDim.x + threadIdx.x;
     const bool vec_ok = ((D & 7) == 0) &&
@@ -557,7 +558,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_norm_fused(
     const float* __restrict__ SCALE,
     __nv_bfloat16* __restrict__ H_OUT,
     __nv_bfloat16* __restrict__ NORM_OUT,
-    float eps, int D, int S, int round_mid) {
+    float eps, int D, int S, int round_mid) { TF_PDL_TOP();
     __shared__ float red[4][8];
     const int r = blockIdx.x, t = threadIdx.x;
     const bool do_round = (round_mid & 1) != 0;
@@ -727,7 +728,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_moe_mix_hc_writeback_nor
     const float* __restrict__ SCALE,
     __nv_bfloat16* __restrict__ H_OUT,
     __nv_bfloat16* __restrict__ NORM_OUT,
-    float eps, int D, int S, int round_mid) {
+    float eps, int D, int S, int round_mid) { TF_PDL_TOP();
     __shared__ float sw[8];
     __shared__ float sg;
     __shared__ float red[4][8];
@@ -881,7 +882,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_moe_mix_hc_writeback_vec
     const __nv_bfloat16* __restrict__ H_IN,
     const __nv_bfloat16* __restrict__ HC_GATE,
     __nv_bfloat16* __restrict__ H_OUT,
-    int D, int S, int round_mid) {
+    int D, int S, int round_mid) { TF_PDL_TOP();
     __shared__ float sw[8];
     __shared__ float sg;
     const int r = blockIdx.x, t = threadIdx.x;
@@ -950,7 +951,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_moe_mix_hc_writeback_vec
 extern "C" __global__ void __launch_bounds__(256) qwen4_hc_act_vec(
     const unsigned short* __restrict__ x,
     unsigned short* __restrict__ out,
-    int rows, int cols, int streams, int injection) {
+    int rows, int cols, int streams, int injection) { TF_PDL_TOP();
     const unsigned long long count = static_cast<unsigned long long>(rows) * cols;
     const bool vec_ok = ((count & 7ull) == 0ull) &&
                         (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u) &&
@@ -978,7 +979,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_vec(
     const unsigned short* __restrict__ gate,
     const unsigned short* __restrict__ up,
     unsigned short* __restrict__ out,
-    int width) {
+    int width) { TF_PDL_TOP();
     const int row = blockIdx.x;
     const int tid_row = blockIdx.y * blockDim.x + threadIdx.x;
     const int t_row = gridDim.y * blockDim.x;
@@ -1055,15 +1056,17 @@ __device__ __forceinline__ void qwen4_dense_run(const unsigned short* gate,const
     if(CONTROL==2)bits=tf_wo_round(tf_wo_bf(bits)+float(repeat));
     out[at]=bits;
 }
-extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) {
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) { TF_PDL_TOP();
     qwen4_dense_run<0>(gate,up,out,width,repeat);
 }
-extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_nan(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) {
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_nan(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) { TF_PDL_TOP();
     qwen4_dense_run<1>(gate,up,out,width,repeat);
 }
-extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_repeat(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) {
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_repeat(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) { TF_PDL_TOP();
     qwen4_dense_run<2>(gate,up,out,width,repeat);
 }
-extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_tail(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) {
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_tail(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) { TF_PDL_TOP();
     qwen4_dense_run<3>(gate,up,out,width,repeat);
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

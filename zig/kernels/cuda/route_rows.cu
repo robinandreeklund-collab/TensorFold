@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // Softmax top-k routing rows for every CUDA family (float64 reference: core/route_ref.zig), a row's bits its own.
 
 // Router logits on mma tiles, K ascending from zero (a row's sums never depend on the row count), and top-k rows.
@@ -53,21 +54,21 @@ using namespace tf_route;
 // route_logits over 32 experts a block (prompt chunks: the input rows are read once per 32 experts).
 extern "C" __global__ void __launch_bounds__(128) tf_route_logits(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                   const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                  int M, int D, int E) {
+                                                                  int M, int D, int E) { TF_PDL_TOP();
     tf_router_mma::logits<4, 2, 128>(X, x_ld, W, OUT, M, D, E);
 }
 
 // route_logits over 128 rows and 64 experts a block, eight warps (from 64 rows), the same sums; EFAST block order.
 extern "C" __global__ void __launch_bounds__(256) tf_route_logits_wide(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                       int M, int D, int E) {
+                                                                       int M, int D, int E) { TF_PDL_TOP();
     tf_router_mma::logits<8, 2, 64, 8, true>(X, x_ld, W, OUT, M, D, E);
 }
 
 // route_logits with three stages of 256 in flight (up to 16 rows, where the router rows' reads set its time).
 extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                      const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                     int M, int D, int E) {
+                                                                     int M, int D, int E) { TF_PDL_TOP();
     tf_router_mma::logits<4, 3, 256>(X, x_ld, W, OUT, M, D, E);
 }
 
@@ -150,13 +151,13 @@ __device__ __forceinline__ void route_logits_mid(const __nv_bfloat16* __restrict
 
 extern "C" __global__ void __launch_bounds__(256) tf_route_logits_m32(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                       const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                      int M, int D, int E) {
+                                                                      int M, int D, int E) { TF_PDL_TOP();
     route_logits_mid<32, 16, 512, 4>(X, x_ld, W, OUT, M, D, E);
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_route_logits_m64(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                       const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                      int M, int D, int E) {
+                                                                      int M, int D, int E) { TF_PDL_TOP();
     route_logits_mid<64, 16, 256, 8>(X, x_ld, W, OUT, M, D, E);
 }
 
@@ -174,7 +175,7 @@ __device__ __forceinline__ void slice_wait(int pending) {
 // Up to 16 rows: 8 experts and <= 8 input rows a CTA, all its K in flight; warp 0 runs route_logits' chain (its bits)
 extern "C" __global__ void __launch_bounds__(128) tf_route_logits_slice(const __nv_bfloat16* __restrict__ X, int x_ld,
                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
-                                                                       int M, int D, int E) {
+                                                                       int M, int D, int E) { TF_PDL_TOP();
     constexpr int KC = 256, MT = 8, EB = 8, PF = 4;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int LD = D + 8, m0 = blockIdx.x * MT, xr = min(MT, M - m0), chunks = (D + KC - 1) / KC;
@@ -237,7 +238,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_slice(const __
 // A row's TOPK largest of NE logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK gated by NE.
 extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __restrict__ L, int NL, int NE, int TOPK,
                                                                int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
-                                                               int shared) {
+                                                               int shared) { TF_PDL_TOP();
     __shared__ float sv[2][NT / 32];
     __shared__ int si[2][NT / 32];
     const int r = blockIdx.x;
@@ -291,7 +292,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
 // Warp-per-row top-k on integer order keys (4 rows/CTA, NE <= 512, TOPK <= 32), matching tf_route_topk bits.
 extern "C" __global__ void __launch_bounds__(NT) tf_route_topk_warp(const float* __restrict__ L, int NL, int NE, int TOPK,
                                                                     int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
-                                                                    int shared, int M) {
+                                                                    int shared, int M) { TF_PDL_TOP();
     constexpr int WV = 16;
     const int r = blockIdx.x * (NT / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (r >= M) return;  // (warp-uniform)
@@ -478,7 +479,7 @@ __device__ __forceinline__ void topk_warp_fused(const float* row, int NE, int TO
 extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode(
     const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
     int M, int D, int E, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
-    int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local, unsigned* __restrict__ ARRIVE) {
+    int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local, unsigned* __restrict__ ARRIVE) { TF_PDL_TOP();
     constexpr int KC = 512, MT = 8, EB = 8, PF = 4, NW = 8, NT = NW * 32;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int LD = D + 8, m0 = blockIdx.x * MT, xr = min(MT, M - m0), chunks = (D + KC - 1) / KC;
@@ -561,7 +562,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode(
 // Warp-per-row softmax top-k with optional fused strided EP pick remap (4 rows/CTA, NE <= 512, TOPK <= 32).
 extern "C" __global__ void __launch_bounds__(NT) tf_route_topk_warp_ep(
     const float* __restrict__ L, int NL, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
-    int shared, int M, int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local) {
+    int shared, int M, int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local) { TF_PDL_TOP();
     const int r = blockIdx.x * (NT / 32) + (threadIdx.x >> 5);
     if (r >= M) return;
     __shared__ uint64_t sc[(NT / 32) * 32];
@@ -570,3 +571,5 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk_warp_ep(
 }
 
 #include "route_fused_v2.cuh"
+
+extern "C" __device__ int tf_pdl_all = 1;

@@ -4,6 +4,13 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const Driver = @import("driver.zig").Driver;
 const Error = @import("driver.zig").Error;
+const platform = @import("sys");
+
+/// Programmatic dependent launches for modules marked tf_pdl_all (every kernel waits first); TF_PDL=0 turns them off.
+fn pdlWanted() bool {
+    const v = platform.c.getenv("TF_PDL") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
 
 pub const Module = struct {
     d: *const Driver,
@@ -43,7 +50,7 @@ pub const Module = struct {
             std.log.err("kernel symbol not in module: {s}", .{name});
             return e;
         };
-        return .{ .d = self.d, .handle = f };
+        return .{ .d = self.d, .handle = f, .pdl = pdlWanted() and self.holds("tf_pdl_all") };
     }
 
     pub const Global = struct { ptr: abi.DevicePtr, len: usize };
@@ -64,6 +71,8 @@ pub const Module = struct {
 pub const Function = struct {
     d: *const Driver,
     handle: abi.Function,
+    /// Its module's kernels all wait for the previous grid first: launch it as a programmatic dependent.
+    pdl: bool = false,
 
     pub fn attribute(self: Function, a: abi.FunctionAttribute) Error!c_int {
         var v: c_int = 0;

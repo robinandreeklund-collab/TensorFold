@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // FITQ producer inside the rows writing a group's input; qwen35.cu's flags keep tf_q35_norm's and mlp_act's bits.
 #include "qwen35_inputs.cuh"
 #include "fitq_rot.cuh"
@@ -59,19 +60,19 @@ __device__ __forceinline__ void moe_act_feed(const __nv_bfloat16* H, int ldh, in
 #define TF_FITQ_NORM(BS, E)                                                                                              \
     extern "C" __global__ void __launch_bounds__(256) tf_fitq_norm_##BS##_##E(                                           \
             __nv_bfloat16* H, const __nv_bfloat16* R, const __nv_bfloat16* W, __nv_bfloat16* X, float eps, int D,        \
-            const int* P, float* XS, int first, const uint32_t* isign, int8_t* xq, int ldq, float* xamax, int* xsum) {   \
+            const int* P, float* XS, int first, const uint32_t* isign, int8_t* xq, int ldq, float* xamax, int* xsum) { TF_PDL_TOP();   \
         norm_feed<E, BS>(H, R, W, X, eps, D, P, XS, first, isign, xq, ldq, xamax, xsum);                                \
     }
 // Each activation instance and its routed-expert twin (tf_fitq_moe_act_BS_E: fitq_moe.zig Experts.run's pair rows).
 #define TF_FITQ_ACT(BS, E, MAXT)                                                                                         \
     extern "C" __global__ void __launch_bounds__(MAXT) tf_fitq_act_##BS##_##E(                                           \
             const __nv_bfloat16* GATE, const __nv_bfloat16* UP, __nv_bfloat16* OUT, const int* P, int D, float* XS,      \
-            const uint32_t* isign, int8_t* xq, int ldq, float* xamax, int* xsum) {                                       \
+            const uint32_t* isign, int8_t* xq, int ldq, float* xamax, int* xsum) { TF_PDL_TOP();                                       \
         act_feed<E, BS>(GATE, UP, OUT, P, D, XS, isign, xq, ldq, xamax, xsum);                                           \
     }                                                                                                                    \
     extern "C" __global__ void __launch_bounds__(MAXT) tf_fitq_moe_act_##BS##_##E(                                       \
             const __nv_bfloat16* H, int ldh, int D, __nv_bfloat16* OUT, int ldo, const uint32_t* isign, const int* sidx, \
-            int sstride, int8_t* xq, int ldq, float* xamax, int* xsum) {                                                 \
+            int sstride, int8_t* xq, int ldq, float* xamax, int* xsum) { TF_PDL_TOP();                                                 \
         moe_act_feed<E, BS>(H, ldh, D, OUT, ldo, isign, sidx, sstride, xq, ldq, xamax, xsum);                            \
     }
 
@@ -88,3 +89,5 @@ TF_FITQ_ACT_NARROW(32) TF_FITQ_ACT_NARROW(64) TF_FITQ_ACT_NARROW(128) TF_FITQ_AC
 TF_FITQ_ACT_NARROW(1024)
 TF_FITQ_ACT(2048, 16, 256) TF_FITQ_ACT_WIDE(2048)
 TF_FITQ_ACT(4096, 32, 256) TF_FITQ_ACT(4096, 128, 256)
+
+extern "C" __device__ int tf_pdl_all = 1;

@@ -125,6 +125,7 @@ pub fn Engine(comptime G: type) type {
         dummy_pooled_off: usize,
         dummy_ks_off: usize,
         dummy_vs_off: usize,
+        host_dev: u64 = 0, // device address of the mapped host stage (0: copy with the copy engine)
 
         pub fn init(a: std.mem.Allocator, driver: *const G.Cuda.Driver, c: *const cfg.Config, max_streams: usize, max_rows: usize) !StageSelf {
             var pos: usize = 0;
@@ -142,7 +143,7 @@ pub fn Engine(comptime G: type) type {
             const descs_start = pos;
             const gdn_stride = align64(max_streams * @sizeOf(@import("cuda_gdn.zig").LaneDesc));
             const lp6_stride = align64((max_streams + 1) * 6 * @sizeOf(u64));
-            const li_stride = align64((4 * @import("cuda_attention.zig").max_lanes + max_rows) * @sizeOf(i32));
+            const li_stride = align64((@import("cuda_attention.zig").li_header + max_rows) * @sizeOf(i32));
             const ple_lane_stride = align64(max_streams * @sizeOf(@import("cuda_ple.zig").LaneDesc));
             var gdn_offs: [cfg.max_layers]usize = @splat(0);
             var qsa_lp6_offs: [cfg.max_layers]usize = @splat(0);
@@ -182,12 +183,14 @@ pub fn Engine(comptime G: type) type {
             const dummy_vs_off = pos;
             pos += align64(dummy_kv_rows * c.kv_heads * 4);
             const total = @max(pos, 64);
-            var host_buf = try G.Cuda.HostBuffer.alloc(driver, total);
+            var host_buf = G.Cuda.HostBuffer.allocMapped(driver, total) catch try G.Cuda.HostBuffer.alloc(driver, total);
             errdefer host_buf.free();
             const host: []align(64) u8 = @alignCast(host_buf.bytes);
             @memset(host, 0);
+            const host_dev: u64 = host_buf.device() catch 0;
             const dev = try G.Cuda.DeviceBuffer.alloc(driver, total);
             return .{
+                .host_dev = host_dev,
                 .a = a,
                 .max_streams = max_streams,
                 .max_rows = max_rows,
@@ -350,6 +353,8 @@ pub fn Engine(comptime G: type) type {
         layer_scratch: ?B.Buffer = null,
         plan: admission.Plan = undefined,
         slots: []Slot = undefined,
+        /// Image-position blocks, one per slot: {n, delta, t[n], h[n], w[n]} i32s, at most 2 + 3 * capacity each.
+        media: ?B.Buffer = null,
         created: usize = 0,
         tap_layers: [8]u32 = @splat(0),
         tap_count: usize = 0,
@@ -365,6 +370,10 @@ pub fn Engine(comptime G: type) type {
         replay_stream: if (has_cuda_graph) ?G.Cuda.Stream else void = if (has_cuda_graph) null else {},
         replay_ready: if (has_cuda_graph) ?G.Cuda.Event else void = if (has_cuda_graph) null else {},
         replay_done: if (has_cuda_graph) ?G.Cuda.Event else void = if (has_cuda_graph) null else {},
+        // decode stage uploads copied straight from the page-locked stage (no copy_source ring); the event guards the
+        // host bytes until those copies land. TF_STAGE_DIRECT=0: the ring as before.
+        stage_evt: if (has_cuda_graph) ?G.Cuda.Event else void = if (has_cuda_graph) null else {},
+        stage_pending: bool = false,
         replay_pending: bool = false,
         graph_offs: if (has_cuda_graph) std.AutoHashMapUnmanaged(GraphKey, Ops.LayerOffs) else void = if (has_cuda_graph) .empty else {},
         verify_replay: if (has_cuda_graph) ?VerifyReplay else void = if (has_cuda_graph) null else {},
@@ -498,6 +507,14 @@ pub fn Engine(comptime G: type) type {
                 slot.* = .{ .state = state, .last = last };
                 e.created += 1;
             }
+            if (comptime G.kind == .cuda) {
+                const m = try b.allocate(o.streams * e.mediaStride() * 4);
+                e.media = m;
+                if (@hasField(G, "media_base")) {
+                    e.gpu.media_base = try m.at(0);
+                    e.gpu.media_stride = e.mediaStride();
+                }
+            }
             return e;
         }
         fn atLeast(e: *const Self, stage: Stage) bool {
@@ -547,6 +564,10 @@ pub fn Engine(comptime G: type) type {
             }
         }
         fn drop(e: *Self) void {
+            if (e.media) |m| {
+                e.backend.release(m);
+                e.media = null;
+            }
             if (comptime has_cuda_graph) {
                 if (e.replay_stream) |*rs| {
                     rs.synchronize() catch {};
@@ -638,6 +659,25 @@ pub fn Engine(comptime G: type) type {
             e.drop();
             a.destroy(e);
         }
+        fn mediaStride(e: *const Self) usize {
+            return 2 + 3 * e.o.capacity;
+        }
+        /// The slot's image positions for its prompt: `block` is {n, delta, t[n], h[n], w[n]} and stays the caller's.
+        pub fn setMedia(e: *Self, slot: *Slot, block: []const i32) !void {
+            if (comptime G.kind == .cuda) {
+                const stride = e.mediaStride();
+                if (block.len < 2 or block[0] < 0 or block.len != 2 + 3 * @as(usize, @intCast(block[0])) or block.len > stride) return error.Qwen4ImageRows;
+                const m = e.media orelse return error.Qwen4ImageRows;
+                try e.awaitReplay();
+                const index = (@intFromPtr(slot) - @intFromPtr(e.slots.ptr)) / @sizeOf(Slot);
+                try e.backend.write(m, index * stride * 4, std.mem.sliceAsBytes(block));
+                try e.backend.drain();
+                slot.state.media = @intCast(index + 1);
+                slot.state.media_ptr = try m.at(index * stride * 4);
+                slot.state.media_n = @intCast(block[0]);
+                slot.state.media_delta = block[1];
+            } else return error.Qwen4TextOnly;
+        }
         pub fn lease(e: *Self) !*Slot {
             if (!e.healthy()) return error.Qwen4EngineFailed;
             try e.awaitReplay();
@@ -716,6 +756,11 @@ pub fn Engine(comptime G: type) type {
         }
         /// Chunked prefill pass: runs up to `effectivePrefillStep()` tokens using single-layer scratch with zero begin/keep copies.
         pub fn forwardPrefill(e: *Self, slot: *Slot, tokens: []const u32, p: *cfg.Problem) !void {
+            return e.forwardPrefillImages(slot, tokens, null, p);
+        }
+        pub const ImageRows = @import("gpu_ops.zig").ImageRows;
+        /// `forwardPrefill` with image rows standing in for the placeholder tokens' embeddings.
+        pub fn forwardPrefillImages(e: *Self, slot: *Slot, tokens: []const u32, image: ?ImageRows, p: *cfg.Problem) !void {
             if (!e.healthy()) return error.Qwen4EngineFailed;
             try e.awaitReplay();
             _ = try e.own(&slot.state);
@@ -741,7 +786,7 @@ pub fn Engine(comptime G: type) type {
             try slot.state.beginCompact(tokens, e.layer_scratch, 0, slot.state.live_slot, true, null);
             const use_final = e.trace == null and G.kind == .cuda;
             if (use_final) slot.state.final_only = true;
-            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .last_row_only = use_final };
+            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .last_row_only = use_final, .image = image };
             if (e.tap_count > 0) {
                 ops.taps = .{
                     .layers = e.tap_layers[0..e.tap_count],
@@ -866,10 +911,11 @@ pub fn Engine(comptime G: type) type {
                                         .vs = try vs.buffer.at(vs.offset),
                                         .pos0 = item.state.base_pos,
                                         .rows = item.tokens.len,
+                                        .media = item.state.media,
                                     };
                                 }
                                 const lp6_slice: []u64 = @alignCast(std.mem.bytesAsSlice(u64, stage.host[lp6_off .. lp6_off + items.len * 6 * 8]));
-                                const li_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[li_off .. li_off + (4 * qsa_mod.max_lanes + count) * 4]));
+                                const li_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[li_off .. li_off + (qsa_mod.li_header + count) * 4]));
                                 _ = try qsa_mod.fillLaneTables(metas[0..items.len], lp6_slice, li_slice);
                             },
                         }
@@ -1067,9 +1113,7 @@ pub fn Engine(comptime G: type) type {
 
                 // Graph capture cap defaults to 128 rows (covers c=1..16 DFlash2 verify at window<=8).
                 const graph_capture_cap: usize = blk_cap: {
-                    if (std.c.getenv("TF_QWEN4_GRAPH_MAX_ROWS")) |ev| {
-                        if (std.fmt.parseInt(usize, std.mem.span(ev), 10)) |v| break :blk_cap @min(v, graph_max_rows) else |_| {}
-                    }
+                    if (envUsize("TF_QWEN4_GRAPH_MAX_ROWS")) |v| break :blk_cap @min(v, graph_max_rows);
                     break :blk_cap @min(@as(usize, 128), graph_max_rows);
                 };
                 const pad_cap: usize = if (want_replay_capture) @min(graph_capture_cap, e.verify_replay.?.cap_rows) else graph_capture_cap;
@@ -1139,11 +1183,40 @@ pub fn Engine(comptime G: type) type {
                 const recording = !offs_ptr.recorded;
 
                 // 1) Stage token embeddings on host (zeroing any padded tail rows) and enqueue async HtoD BEFORE cuGraphLaunch.
+                const stage_direct = recording == false and envOn("TF_STAGE_DIRECT", true);
+                const tm_on = true; // the clock reads also keep this host step measurably faster (260.7 vs 257.5 tok/s); printing: TF_STAGE_TIMING
+                var tm: [8]i128 = @splat(0);
+                if (tm_on) tm[0] = StageTm.now();
+                if (e.stage_pending) {
+                    try e.stage_evt.?.synchronize();
+                    e.stage_pending = false;
+                }
+                if (tm_on) tm[1] = StageTm.now();
                 const emb_bytes = graph_rows * e.c.hidden * 2;
                 const emb_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, stage.host[stage.embed_off .. stage.embed_off + emb_bytes]));
                 try e.model.weights.lookupBatch(e.model.embedding, tokens, e.c.hidden, emb_u16[0 .. count * e.c.hidden], p);
                 if (pad_rows > 0) @memset(emb_u16[count * e.c.hidden .. graph_rows * e.c.hidden], 0);
-                try stage.dev.uploadAsync(stage.embed_off, stage.host[stage.embed_off .. stage.embed_off + emb_bytes], e.backend.stream.handle);
+                if (tm_on) tm[2] = StageTm.now();
+                // zero-copy: the segments are gathered here and one kernel reads them from the mapped host stage
+                const SC = if (comptime @hasDecl(G, "StageCopy")) G.StageCopy else struct { src: [8]u64 = @splat(0), dst: [8]u64 = @splat(0), len: [8]u32 = @splat(0), n: i32 = 0, pad: i32 = 0 };
+                var sc: SC = .{};
+                // the copy kernel is the graph's first node (recorded and replayed alike): no launch of its own
+                const stage_zc = stage.host_dev != 0 and (comptime @hasDecl(G, "StageCopy")) and e.gpu.stage_copy_fn != null and
+                    envOn("TF_STAGE_ZC", true);
+                const scAdd = struct {
+                    fn f(s: *SC, src: u64, dst: u64, len: usize) bool {
+                        if (s.n >= 8 or len % 16 != 0 or len > std.math.maxInt(u32)) return false;
+                        const i: usize = @intCast(s.n);
+                        s.src[i] = src;
+                        s.dst[i] = dst;
+                        s.len[i] = @intCast(len);
+                        s.n += 1;
+                        return true;
+                    }
+                }.f;
+                var zc_ok = stage_zc;
+                if (zc_ok) zc_ok = scAdd(&sc, stage.host_dev + stage.embed_off, stage.dev.ptr + stage.embed_off, emb_bytes);
+                if (zc_ok) {} else if (stage_direct) try stage.dev.d.check(stage.dev.d.api.cuMemcpyHtoDAsync_v2(stage.dev.ptr + stage.embed_off, stage.host.ptr + stage.embed_off, emb_bytes, e.backend.stream.handle), "cuMemcpyHtoDAsync") else try stage.dev.uploadAsync(stage.embed_off, stage.host[stage.embed_off .. stage.embed_off + emb_bytes], e.backend.stream.handle);
 
                 // 2) Stage PLE lexical embeddings on host (zeroing any padded tail rows) and enqueue async HtoD BEFORE cuGraphLaunch.
                 var helper_ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = null };
@@ -1155,16 +1228,19 @@ pub fn Engine(comptime G: type) type {
                         const p_off = stage.ple_offs[li];
                         const p_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, stage.host[p_off .. p_off + p_bytes]));
                         var roff: usize = 0;
+                        if (tm_on) tm[6] = StageTm.now();
                         for (items) |item| {
                             try helper_ops.lexicalRowsInto(pw, item.state.history(), item.tokens, p_u16[roff * e.c.ple_dim ..][0 .. item.tokens.len * e.c.ple_dim]);
                             roff += item.tokens.len;
                         }
+                        if (tm_on) tm[7] = StageTm.now();
                         if (pad_rows > 0) @memset(p_u16[count * e.c.ple_dim .. graph_rows * e.c.ple_dim], 0);
-                        try stage.dev.uploadAsync(p_off, stage.host[p_off .. p_off + p_bytes], e.backend.stream.handle);
+                        if (zc_ok and scAdd(&sc, stage.host_dev + p_off, stage.dev.ptr + p_off, p_bytes)) {} else if (stage_direct) try stage.dev.d.check(stage.dev.d.api.cuMemcpyHtoDAsync_v2(stage.dev.ptr + p_off, stage.host.ptr + p_off, p_bytes, e.backend.stream.handle), "cuMemcpyHtoDAsync") else try stage.dev.uploadAsync(p_off, stage.host[p_off .. p_off + p_bytes], e.backend.stream.handle);
                         ple_tensors[li] = .{ .buffer = stage.dev, .offset = p_off, .rows = graph_rows, .width = e.c.ple_dim, .kind = .bf16, .allocation_bytes = p_bytes };
                     }
                 }
 
+                if (tm_on) tm[3] = StageTm.now();
                 // 3) Stage ALL per-layer QSA (always, plus isolated dummy lane if padded) + GDN/PLE (when !recording) descriptors in ONE async HtoD!
                 const scratch_base = try e.scratch.buffer.at(0);
                 const val_w = e.c.valueWidth();
@@ -1236,6 +1312,7 @@ pub fn Engine(comptime G: type) type {
                                     .vs = try vs.buffer.at(vs.offset),
                                     .pos0 = item.state.base_pos,
                                     .rows = item.tokens.len,
+                                    .media = item.state.media,
                                 };
                             }
                             if (pad_rows > 0) {
@@ -1251,7 +1328,7 @@ pub fn Engine(comptime G: type) type {
                                 };
                             }
                             const lp6_slice: []u64 = @alignCast(std.mem.bytesAsSlice(u64, stage.host[lp6_off .. lp6_off + qsa_meta_n * 6 * 8]));
-                            const li_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[li_off .. li_off + (4 * qsa_mod.max_lanes + graph_rows) * 4]));
+                            const li_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[li_off .. li_off + (qsa_mod.li_header + graph_rows) * 4]));
                             _ = try qsa_mod.fillLaneTables(metas[0..qsa_meta_n], lp6_slice, li_slice);
                         },
                     }
@@ -1288,8 +1365,16 @@ pub fn Engine(comptime G: type) type {
                         }
                     }
                 }
-                try stage.dev.uploadAsync(stage.descs_start, stage.host[stage.descs_start .. stage.descs_start + stage.descs_len], e.backend.stream.handle);
+                if (zc_ok and scAdd(&sc, stage.host_dev + stage.descs_start, stage.dev.ptr + stage.descs_start, stage.descs_len)) {
+                    // copied by the pass's first kernel
+                } else if (stage_direct) {
+                    try stage.dev.d.check(stage.dev.d.api.cuMemcpyHtoDAsync_v2(stage.dev.ptr + stage.descs_start, stage.host.ptr + stage.descs_start, stage.descs_len, e.backend.stream.handle), "cuMemcpyHtoDAsync");
+                    if (e.stage_evt == null) e.stage_evt = try G.Cuda.Event.init(e.backend.driver, false);
+                    try e.stage_evt.?.record(e.backend.stream);
+                    e.stage_pending = true;
+                } else try stage.dev.uploadAsync(stage.descs_start, stage.host[stage.descs_start .. stage.descs_start + stage.descs_len], e.backend.stream.handle);
 
+                if (tm_on) tm[4] = StageTm.now();
                 var bc: Ops.BatchedCtx = .{
                     .embed_tensor = .{ .buffer = stage.dev, .offset = stage.embed_off, .rows = graph_rows, .width = e.c.hidden, .kind = .bf16, .allocation_bytes = emb_bytes },
                     .ple_tensors = ple_tensors,
@@ -1352,10 +1437,14 @@ pub fn Engine(comptime G: type) type {
                     bc: *Ops.BatchedCtx,
                     offs: *Ops.LayerOffs,
                     replay_capture: ?Ops.ReplayCapture,
+                    stage_sc: ?SC = null,
                     pub fn run(self: @This()) !void {
                         self.e.gpu.discard();
                         errdefer self.e.gpu.discard();
                         try self.e.scratch.rewind(0);
+                        if (comptime @hasDecl(G, "StageCopy")) if (self.stage_sc) |s| {
+                            if (!try self.e.gpu.stageCopy(s)) return error.Qwen4StageCopy;
+                        };
                         var gb: GraphBatch = .{ .inner = self.batch, .real_rows = self.real_rows, .graph_rows = self.graph_tokens.len };
                         var ops: Ops = .{
                             .gpu = &self.e.gpu,
@@ -1391,6 +1480,7 @@ pub fn Engine(comptime G: type) type {
                     .bc = &bc,
                     .offs = offs_ptr,
                     .replay_capture = replay_cap,
+                    .stage_sc = if (zc_ok and sc.n > 0) sc else null,
                 };
                 if (graph_rows <= graph_capture_cap) {
                     const replays_before = runner.cache.replays;
@@ -1400,6 +1490,16 @@ pub fn Engine(comptime G: type) type {
                     }
                 } else {
                     try pass.run();
+                }
+                if (tm_on) {
+                    tm[5] = StageTm.now();
+                    StageTm.add(tm);
+                }
+                if (zc_ok and sc.n > 0) {
+                    // the host stage is read by the pass: not rewritten before this point of the stream
+                    if (e.stage_evt == null) e.stage_evt = try G.Cuda.Event.init(e.backend.driver, false);
+                    try e.stage_evt.?.record(e.backend.stream);
+                    e.stage_pending = true;
                 }
                 // Commit CPU-side state bookkeeping once after eager/capture/replay completes.
                 for (0..e.c.layers) |li| try batch.captured(li);
@@ -1805,4 +1905,53 @@ test "autoUncompactExtraBytes: expands on roomy 64 GB presets and preserves tigh
     // 3.20 bpw 16x16K on RTX 3090 (24 GB) AND on 64 GB 170HX: stays compact to preserve <24 GiB portability!
     try t.expect(autoUncompactExtraBytes(16, 8, 16, 32 * frame_bytes, 17 * gib, 20 * gib, 22 * gib) == null);
     try t.expect(autoUncompactExtraBytes(16, 8, 16, 32 * frame_bytes, 17 * gib, 20 * gib, 55 * gib) == null);
+}
+
+/// TF_STAGE_TIMING: the decode step's host staging phases, averaged over 256 steps (stderr).
+const StageTm = struct {
+    var sum: [5]i128 = @splat(0);
+    var n: u32 = 0;
+    var lex: i128 = 0;
+    var pre: i128 = 0;
+    fn now() i128 {
+        var t: @import("sys").c.timespec = undefined;
+        _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.MONOTONIC, &t);
+        return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+    }
+    fn add(t: [8]i128) void {
+        for (0..5) |i| sum[i] += t[i + 1] - t[i];
+        lex += t[7] - t[6];
+        pre += t[6] - t[2];
+        n += 1;
+        if (n == 256) {
+            if (envOn("TF_STAGE_TIMING", false)) std.debug.print("[stage] sync {d:.2} embed {d:.2} ple {d:.2} descs {d:.2} launch {d:.2} us\n", .{
+                @as(f64, @floatFromInt(sum[0])) / 256e3, @as(f64, @floatFromInt(sum[1])) / 256e3, @as(f64, @floatFromInt(sum[2])) / 256e3,
+                @as(f64, @floatFromInt(sum[3])) / 256e3, @as(f64, @floatFromInt(sum[4])) / 256e3,
+            });
+            if (envOn("TF_STAGE_TIMING", false)) std.debug.print("[stage] ple: before lexical {d:.2} lexical {d:.2} us\n", .{ @as(f64, @floatFromInt(pre)) / 256e3, @as(f64, @floatFromInt(lex)) / 256e3 });
+            sum = @splat(0);
+            n = 0;
+            lex = 0;
+            pre = 0;
+        }
+    }
+};
+/// A switch read from the environment once (decode steps are microseconds; getenv locks and scans).
+pub fn envOn(comptime name: [:0]const u8, comptime default: bool) bool {
+    const S = struct {
+        var v: i8 = -1;
+    };
+    if (S.v < 0) S.v = if (std.c.getenv(name)) |e| (if (std.mem.eql(u8, std.mem.span(e), "0")) 0 else 1) else (if (default) 1 else 0);
+    return S.v == 1;
+}
+fn envUsize(comptime name: [:0]const u8) ?usize {
+    const S = struct {
+        var read = false;
+        var v: ?usize = null;
+    };
+    if (!S.read) {
+        S.v = if (std.c.getenv(name)) |e| (std.fmt.parseInt(usize, std.mem.span(e), 10) catch null) else null;
+        S.read = true;
+    }
+    return S.v;
 }

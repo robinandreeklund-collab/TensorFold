@@ -92,6 +92,7 @@ pub const Kernels = struct {
     rot_fns: [rot_blocks][4]?Function,
     rot_spread_fns: [2]Function,
     rot_multi_256_fn: Function,
+    rot_8192_c4_fn: ?Function = null, // tf_fitq_rot_8192_c4 (one row on a 4-CTA cluster; slower under PDL, TF_ROT_C4=1: on)
     dec_fns: [codes.len][5][2]Function,
     dec_grid: [codes.len][5][2]u32,
     dec64_fns: [codes.len][2]Function,
@@ -252,6 +253,7 @@ pub const Kernels = struct {
             k.rot_spread_fns[i] = try k.rot_mod.function(std.fmt.comptimePrint("tf_fitq_rot_spread_{d}_8", .{bs}));
         }
         k.rot_multi_256_fn = try k.rot_mod.function("tf_fitq_rot_multi_256_8");
+        k.rot_8192_c4_fn = k.rot_mod.function("tf_fitq_rot_8192_c4") catch null;
         k.p5k = try p5.Kernels.load(d, k.dec_mod, k.pre_mod, k.rot_mod, k.sms, k.smem_optin);
         return k;
     }
@@ -290,6 +292,14 @@ pub const Kernels = struct {
         if (x.xq % 16 != 0 or x.ldx % 16 != 0 or x.ldx < host.rowPitch(d) or x.amax % 4 != 0 or x.sum % 4 != 0) return error.FitqShape;
         if (host.rotShared(d, rot_in, e) + k.rot_static_max > k.smem_optin) return error.FitqShape;
         const b = std.math.log2_int(u32, rot_in);
+        if (rows == 1 and rot_in == 8192 and d == 8192 and sidx == 0 and signs != 0) if (k.rot_8192_c4_fn) |f| {
+            const c4_on = if (@import("sys").c.getenv("TF_ROT_C4")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 223 vs 255 tok/s: opt-in
+            if (c4_on) {
+                var a: launch.Args = .{};
+                inline for (.{ in, signs, x.xq, x.amax, x.sum }) |v| a.add(v);
+                return launch.launch(f, .{ .grid = .{ .x = 4, .y = 1, .z = 1 }, .block = .{ .x = 128 }, .shared = 0 }, s, &a);
+            }
+        };
         const spread_e = if (spread != 0 and sidx == 0) host.rotSpread(rot_in, d, rows) else null;
         if (spread_e) |se| {
             if (spread % 4 != 0) return error.FitqShape;

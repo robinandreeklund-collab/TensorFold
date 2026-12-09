@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // One value head per block: depthwise conv, the delta-rule step, then the gated RMSNorm, without FMA contraction.
 
 #include <cuda_bf16.h>
@@ -37,7 +38,7 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_gdn_chain(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
         const void* __restrict__ cw, const float* state_in, const float* __restrict__ a_log,
         const float* __restrict__ dt_bias, const void* __restrict__ norm_w, float eps, int rows,
-        __nv_bfloat16* __restrict__ out, float* __restrict__ xs, float* state_out, int NK, int NV, int gate, int weight_flags, unsigned long long STATE_STRIDE) {
+        __nv_bfloat16* __restrict__ out, float* __restrict__ xs, float* state_out, int NK, int NV, int gate, int weight_flags, unsigned long long STATE_STRIDE) { TF_PDL_TOP();
     const int C = 2 * NK * DK + NV * DV;
     const int PW = C + NV * DV + 2 * NV;
     const int hv = blockIdx.x, hk = hv / (NV / NK);
@@ -142,3 +143,5 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_gdn_chain(
         }
     }
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

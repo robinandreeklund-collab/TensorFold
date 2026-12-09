@@ -37,6 +37,16 @@ pub fn Placed(comptime B: type) type {
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        /// n-gram table shard records by table, resolved once (decode looks rows up every token)
+        ngram_cache: [4]NgramCache = @splat(.{}),
+        /// the token table's record, resolved once
+        embed_name: []const u8 = "",
+        embed_rec: ?*const @import("core").fitq.Record = null,
+        const NgramCache = struct {
+            name: []const u8 = "",
+            rows: usize = 0,
+            recs: [256]?*const @import("core").fitq.Record = @splat(null),
+        };
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
             defer out.storage.deinit();
@@ -248,7 +258,12 @@ pub fn Placed(comptime B: type) type {
             if (ids.len == 0) return;
             if (self.reader.fitq != null) {
                 var kbuf: [320]u8 = undefined;
-                const rec = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+                const rec = if (self.embed_rec != null and std.mem.eql(u8, self.embed_name, name)) self.embed_rec.? else blk: {
+                    const r = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+                    self.embed_name = try self.storage.allocator().dupe(u8, name);
+                    self.embed_rec = r;
+                    break :blk r;
+                };
                 if (rec.kind == .int8row) {
                     for (ids, 0..) |id, r| try fitq_pack.decodeInt8Row(rec, id, out[r * width ..][0..width]);
                     return;
@@ -270,11 +285,42 @@ pub fn Placed(comptime B: type) type {
             if (ids.len == 0) return;
             if (self.reader.fitq != null and self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
                 var kbuf: [320]u8 = undefined;
-                const first = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
+                const slot: ?*NgramCache = blk: {
+                    for (&self.ngram_cache) |*c| if (c.rows != 0 and std.mem.eql(u8, c.name, name)) break :blk c;
+                    for (&self.ngram_cache) |*c| if (c.rows == 0) break :blk c;
+                    break :blk null;
+                };
+                var local: [256]?*const @import("core").fitq.Record = @splat(null);
+                const fresh = if (slot) |s| s.rows == 0 else true;
+                const first = if (!fresh) slot.?.recs[0].? else self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
                 if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != width) return error.Qwen4MoeTableShardShape;
                 const shard_rows = first.shape[0];
-                var cache: [256]?*const @import("core").fitq.Record = @splat(null);
+                if (fresh) if (slot) |s| {
+                    s.name = try self.storage.allocator().dupe(u8, name);
+                    s.rows = shard_rows;
+                    s.recs = @splat(null);
+                };
+                const cache: *[256]?*const @import("core").fitq.Record = if (slot) |s| &s.recs else &local;
                 cache[0] = first;
+                // the rows are scattered over the mapped table: touch every row and scale first so their misses
+                // overlap, then decode (same values)
+                var parts: [64]?*const @import("core").fitq.Record = @splat(null);
+                if (ids.len <= parts.len) for (ids, 0..) |id, r| {
+                    const shard_id = id / shard_rows;
+                    if (shard_id >= self.c.ngram_parts or shard_id >= cache.len) break;
+                    const part = cache[shard_id] orelse (self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse break);
+                    cache[shard_id] = part;
+                    parts[r] = part;
+                    const row = id % shard_rows;
+                    const u = part.parts.u8;
+                    const s = part.parts.scale;
+                    if (part.rank == 2 and (row + 1) * part.shape[1] <= u.len and row * 2 + 2 <= s.len) {
+                        const base = row * part.shape[1];
+                        var off: usize = 0;
+                        while (off < part.shape[1]) : (off += 64) @prefetch(u.ptr + base + off, .{});
+                        @prefetch(s.ptr + row * 2, .{});
+                    }
+                };
                 for (ids, 0..) |id, r| {
                     const shard_id = id / shard_rows;
                     if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;

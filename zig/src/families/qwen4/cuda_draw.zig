@@ -18,6 +18,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         buffers: usize = 0,
         draws: C.sample.Draws = undefined,
         greedy: C.Function = undefined,
+        host_copy: ?C.Function = null, // tf_copy_u32_host_kernel
+        host_ids: ?[*]volatile u32 = null, // page-locked mapped token ids (max_rows), host side
+        host_ids_dev: u64 = 0,
         greedy_part: ?C.Function = null,
         greedy_join: ?C.Function = null,
         sms: usize = 64,
@@ -42,6 +45,21 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
             out.greedy_part = out.argmax.function("tf_argmax_rows_i32_part_kernel") catch null;
             out.greedy_join = out.argmax.function("tf_argmax_rows_i32_join_kernel") catch null;
+            if (comptime @hasField(B, "driver") and @hasDecl(C, "abi")) zc: {
+                if (std.c.getenv("TF_ZC_TOKENS")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) break :zc;
+                const f = out.argmax.function("tf_copy_u32_host_kernel") catch break :zc;
+                var hp: ?*anyopaque = null;
+                // CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP
+                if (b.driver.api.cuMemHostAlloc(@ptrCast(&hp), max_rows * 4, 0x01 | 0x02) != 0 or hp == null) break :zc;
+                var dp: C.abi.DevicePtr = 0;
+                if (b.driver.api.cuMemHostGetDevicePointer_v2(&dp, hp, 0) != 0) {
+                    _ = b.driver.api.cuMemFreeHost(hp);
+                    break :zc;
+                }
+                out.host_copy = f;
+                out.host_ids = @ptrCast(@alignCast(hp));
+                out.host_ids_dev = dp;
+            }
             if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
             if (out.greedy_part) |gp| {
                 if (try gp.attribute(.max_threads_per_block) < 256) out.greedy_part = null;
@@ -61,6 +79,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             return out;
         }
         pub fn deinitDrained(d: *Self) void {
+            if (comptime @hasField(B, "driver")) if (d.host_ids) |h| {
+                _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(@volatileCast(h)));
+            };
             if (d.buffers == 2) d.backend.release(d.output);
             if (d.buffers > 0) d.backend.release(d.meta);
             if (d.modules == 2) d.argmax.unload();
@@ -162,6 +183,34 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         }
         pub fn read(d: *Self, offset: usize, out: []u32) !void {
             if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;
+            // a discrete GPU: the copy rides the stream into this thread's page-locked bounce, so the one drain also
+            // lands the tokens (a synchronous pageable cuMemcpyDtoH after it took 24 us a token)
+            if (comptime @hasField(B, "driver")) if (d.host_copy) |f| if (out.len > 0 and out.len <= max_rows) {
+                try d.backend.enter();
+                var a: C.Args = .{};
+                a.add(try d.output.at(offset));
+                a.add(d.host_ids_dev);
+                a.add(@as(i32, @intCast(out.len)));
+                try C.launch.launch(f, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, d.backend.stream, &a);
+                try d.backend.drain();
+                const h = d.host_ids.?;
+                for (out, 0..) |*o, i| o.* = h[i];
+                for (out) |token| if (token >= d.vocab) return error.Qwen4DrawToken;
+                return;
+            };
+            if (comptime @hasDecl(C, "download_stage") and @hasField(B, "driver")) {
+                const n = out.len * 4;
+                if (n > 0 and n <= 64 << 10 and !(try C.download_stage.integrated(d.backend.driver))) {
+                    try d.backend.enter();
+                    const bounce = try C.download_stage.take(d.backend.driver, n);
+                    const src = try d.output.at(offset);
+                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyDtoHAsync_v2(bounce.ptr, src, n, d.backend.stream.handle), "cuMemcpyDtoHAsync");
+                    try d.backend.drain();
+                    @memcpy(std.mem.sliceAsBytes(out), bounce[0..n]);
+                    for (out) |token| if (token >= d.vocab) return error.Qwen4DrawToken;
+                    return;
+                }
+            }
             try d.backend.drain();
             try d.output.download(offset, std.mem.sliceAsBytes(out));
             for (out) |token| if (token >= d.vocab) return error.Qwen4DrawToken;

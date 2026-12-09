@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // Flash Next's attention glue and its sparse indexer's pooling and scores: each row's own fixed-order sums.
 
 // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
@@ -98,7 +99,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep(const __nv_bfloat
                                                                __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC,
                                                                __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
-                                                               int NI, int IHD, int HALF) {
+                                                               int NI, int IHD, int HALF) { TF_PDL_TOP();
     fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
                              0, Pg{});
 }
@@ -109,7 +110,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media(const __nv_
                                                                __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC,
                                                                __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
-                                                               int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
+                                                               int NI, int IHD, int HALF, const int* rope3, int n, int delta) { TF_PDL_TOP();
     fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
                              delta, Pg{});
 }
@@ -120,7 +121,7 @@ extern "C" __global__ void __launch_bounds__(256)
                        const float* __restrict__ KW, const float* __restrict__ IW, const float* __restrict__ INV,
                        __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
                        __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
-                       int NKV, int NI, int IHD, int HALF, Pg pg) {
+                       int NKV, int NI, int IHD, int HALF, Pg pg) { TF_PDL_TOP();
     fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
                             0, pg);
 }
@@ -131,14 +132,14 @@ extern "C" __global__ void __launch_bounds__(256)
                              const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
                              __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
                              __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
-                             int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
+                             int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) { TF_PDL_TOP();
     fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
                             delta, pg);
 }
 
 // glue._attn_gate, program (row, head) of HD threads: bf16(o / (1 + e^-gate)) and its 32-group sums.
 extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict__ P,
-                                                               __nv_bfloat16* __restrict__ OUT, float* __restrict__ XS, int PW, int NQ) {
+                                                               __nv_bfloat16* __restrict__ OUT, float* __restrict__ XS, int PW, int NQ) { TF_PDL_TOP();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
     const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
@@ -178,14 +179,14 @@ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* __restrict
 extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
                                                               const int* __restrict__ POS0, const float* __restrict__ W,
                                                               const float* __restrict__ INV, float eps, int R, int DI, int HALF,
-                                                              int RATIO) {
+                                                              int RATIO) { TF_PDL_TOP();
     fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, Pg{});
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool_media(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
                                                               const int* __restrict__ POS0, const float* __restrict__ W,
                                                               const float* __restrict__ INV, float eps, int R, int DI, int HALF,
-                                                              int RATIO, const int* rope3, int n, int delta) {
+                                                              int RATIO, const int* rope3, int n, int delta) { TF_PDL_TOP();
     fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, Pg{});
 }
 
@@ -193,7 +194,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool_media(const __nv_b
 extern "C" __global__ void __launch_bounds__(128)
     fn_qsa_pool_paged(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
                       const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
-                      float eps, int R, int DI, int HALF, int RATIO, Pg pg) {
+                      float eps, int R, int DI, int HALF, int RATIO, Pg pg) { TF_PDL_TOP();
     fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, pg);
 }
 
@@ -201,14 +202,14 @@ extern "C" __global__ void __launch_bounds__(128)
     fn_qsa_pool_media_paged(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
                             const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
                             float eps, int R, int DI, int HALF, int RATIO, const int* rope3, int n, int delta,
-                            Pg pg) {
+                            Pg pg) { TF_PDL_TOP();
     fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, pg);
 }
 
 // attention._scores, program (row, 64 blocks): the heads' sum of relu(q . k) / sqrt(DI), rows past TOP (DI 128).
 extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
                                                                 const int* __restrict__ POS0, float* __restrict__ SC, int NB, int HI,
-                                                                int RATIO, int TOP) {
+                                                                int RATIO, int TOP) { TF_PDL_TOP();
     constexpr int DI = 128;
     __shared__ float qs[8][DI];
     const int r = blockIdx.x, j = blockIdx.y;
@@ -470,7 +471,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks(const __nv_bflo
                                                                  float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                                                  const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                  const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
-                                                                 float SCALE, int IDW, int QSA) {
+                                                                 float SCALE, int IDW, int QSA) { TF_PDL_TOP();
     attn_chunks<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
@@ -479,7 +480,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused(const __nv_bfloa
                                                                 const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                                                 float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH,
-                                                                float SCALE, int IDW, int QSA) {
+                                                                float SCALE, int IDW, int QSA) { TF_PDL_TOP();
     attn_chunks<1, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
 }
 
@@ -489,7 +490,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one(const __nv_
                                                                      float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                                                      const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                      const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
-                                                                     float SCALE, int IDW, int QSA) {
+                                                                     float SCALE, int IDW, int QSA) { TF_PDL_TOP();
     attn_chunks<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
@@ -499,7 +500,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_ahead(const __n
                                                                        float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                                                        const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                        const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
-                                                                       float SCALE, int IDW, int QSA) {
+                                                                       float SCALE, int IDW, int QSA) { TF_PDL_TOP();
     attn_chunks<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
@@ -508,7 +509,7 @@ extern "C" __global__ void __launch_bounds__(128)
     fn_attn_fused_paged(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                         const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
                         const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
-                        int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+                        int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) { TF_PDL_TOP();
     attn_chunks<1, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW,
                                      QSA, pg);
 }
@@ -518,7 +519,7 @@ extern "C" __global__ void __launch_bounds__(128)
                              const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ PO,
                              float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
                              const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
-                             int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+                             int NCH, float SCALE, int IDW, int QSA, Pg pg) { TF_PDL_TOP();
     attn_chunks<1, true, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
                                       pg);
 }
@@ -528,7 +529,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
-                               int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+                               int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) { TF_PDL_TOP();
     attn_chunks<2, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
                                        pg);
 }
@@ -563,7 +564,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
                                                                 const float* __restrict__ PL, const int* __restrict__ POS0,
                                                                 __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
-                                                                int QSA) {
+                                                                int QSA) { TF_PDL_TOP();
     fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
 }
 
@@ -577,8 +578,10 @@ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16* __restrict_
 extern "C" __global__ void __launch_bounds__(256)
     fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
                         const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
-                        Pg pg) {
+                        Pg pg) { TF_PDL_TOP();
     qsa_tile::scores_body<8, 4, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
 }
 
 #include "flashnext_attn_lanes.cuh"
+
+extern "C" __device__ int tf_pdl_all = 1;

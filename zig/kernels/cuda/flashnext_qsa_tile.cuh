@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 // fn_qsa_scores' sums without shuffles: warp_sum's tree in the thread, leaves bit-reversed, R rows a block (same bits).
 namespace qsa_tile {
 constexpr int DI = 128;
@@ -81,7 +82,7 @@ __device__ __forceinline__ void scores_body(const __nv_bfloat16* __restrict__ IQ
 template <int R, int HI>
 __global__ void __launch_bounds__(256) scores(const __nv_bfloat16* __restrict__ IQ,
                                               const __nv_bfloat16* __restrict__ POOLED, const int* __restrict__ POS0,
-                                              float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+                                              float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) { TF_PDL_TOP();
     scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
 }
 }  // namespace qsa_tile

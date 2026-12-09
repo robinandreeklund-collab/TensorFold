@@ -168,3 +168,7 @@ static void run_tasks(Task* tasks,int threads=256) {
     for (int i=0;i<threads;++i)tasks[i].handle.destroy();
 }
 }
+
+#ifndef TF_PDL_TOP
+#define TF_PDL_TOP() do { } while (0)
+#endif

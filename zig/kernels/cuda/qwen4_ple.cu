@@ -1,3 +1,4 @@
+#include "tf_pdl.cuh"
 #include <cuda_bf16.h>
 #include "common/glue_math.cuh"
 using namespace tf_glue;
@@ -7,7 +8,7 @@ using tf_common::block_sum_serial;
 extern "C" __global__ void __launch_bounds__(512) qwen4_ple_gate(const __nv_bfloat16* __restrict__ KEYS, const __nv_bfloat16* __restrict__ VALS,
                                                               const __nv_bfloat16* __restrict__ H, const float* __restrict__ NK,
                                                               const float* __restrict__ NQ, __nv_bfloat16* __restrict__ GATED,
-                                                              float* __restrict__ PSS, float eps, int D, int S) {
+                                                              float* __restrict__ PSS, float eps, int D, int S) { TF_PDL_TOP();
     __shared__ float scratch[32];
     const int r = blockIdx.x;
     const float fd = static_cast<float>(D);
@@ -48,7 +49,7 @@ extern "C" __global__ void __launch_bounds__(512) qwen4_ple_conv(const __nv_bflo
                                                               const float* __restrict__ NC, const __nv_bfloat16* __restrict__ TAIL,
                                                               const float* __restrict__ CW, const __nv_bfloat16* H,
                                                               __nv_bfloat16* HOUT, __nv_bfloat16* __restrict__ NROW, float eps,
-                                                              int D, int S, int TAPS, int DIL) {
+                                                              int D, int S, int TAPS, int DIL) { TF_PDL_TOP();
     const int r = blockIdx.x;
     const int w = S * D, nt = (TAPS - 1) * DIL;
     const int e = blockIdx.y * blockDim.x + threadIdx.x;
@@ -76,3 +77,5 @@ extern "C" __global__ void __launch_bounds__(512) qwen4_ple_conv(const __nv_bflo
     const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[r * S + s], fd), eps)));
     NROW[at] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(g, rinv), NC[e]));
 }
+
+extern "C" __device__ int tf_pdl_all = 1;

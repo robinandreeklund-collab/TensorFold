@@ -9,13 +9,21 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         const Self = @This();
         pub const Stream = L.Stream;
         pub const Snap = @import("snapshot.zig").Snapshot(B);
-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
+        /// A prompt's image rows on the host, owned by its lane until release.
+        pub const Held = struct { feats: []u16, src: []i32, width: usize, media: []i32 };
+        /// The platform's image tower: `make` encodes the images that end after `from` into rows allocated in `a`.
+        pub const Images = struct {
+            ctx: *anyopaque,
+            make: *const fn (ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32, images: @FieldType(L.Stream, "images"), from: usize) anyerror!Held,
+        };
+        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, held: ?Held = null };
         a: std.mem.Allocator,
         e: *E,
         d: *D,
         lanes: []Lane,
         next_handle: u64 = 1,
         key: [32]u8,
+        images: ?Images = null,
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -72,7 +80,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         pub fn acquire(l: *Self, s: *L.Stream) !*Lane {
             if (!l.e.healthy()) return error.Qwen4EngineFailed;
             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
-            if (s.images.len > 0 or s.embedding != null) return error.Qwen4TextOnly;
+            if (s.embedding != null or (s.images.len > 0 and l.images == null)) return error.Qwen4TextOnly;
             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
             for (l.lanes) |*lane| if (lane.stream == null) {
@@ -134,7 +142,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 break;
             };
             var problem: cfg.Problem = .{};
-            try l.e.forwardPrefill(lane.slot.?, s.prompt()[lane.filled..end], &problem);
+            if (s.images.len > 0 and lane.held == null) {
+                const im = l.images orelse return error.Qwen4TextOnly;
+                try l.e.awaitReplay();
+                lane.held = try im.make(im.ctx, l.a, s.prompt(), s.images, lane.filled);
+                try l.e.setMedia(lane.slot.?, lane.held.?.media);
+            }
+            const image: ?E.ImageRows = if (lane.held) |h| .{ .feats = h.feats, .src = h.src[lane.filled..end], .width = h.width } else null;
+            try l.e.forwardPrefillImages(lane.slot.?, s.prompt()[lane.filled..end], image, &problem);
             if (comptime E.Gpu.kind == .metal) L.prefill_widths.completed(l.a, s, end - lane.filled);
             lane.filled = end;
             s.fill_at.store(@intCast(end), .release);
@@ -362,6 +377,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             l.e.release(lane.slot.?) catch {
                 l.e.fail();
             };
+            if (lane.held) |h| {
+                l.a.free(h.feats);
+                l.a.free(h.src);
+                l.a.free(h.media);
+            }
             lane.* = .{};
         }
         fn captureCount(p: *anyopaque) u64 {

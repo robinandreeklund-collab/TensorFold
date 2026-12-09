@@ -7,7 +7,7 @@ pub fn refusal(o: anytype) ?[]const u8 {
 }
 pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) ?[]const u8 {
     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
-    if (o.vision != null) return "Qwen4: --vision needs a published dense image schema";
+    if (o.vision != null and backend != .cuda) return "Qwen4: --vision is supported on CUDA only";
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (@hasField(@TypeOf(o), "kv_int8") and o.kv_int8 and backend != .cuda) return "Qwen4: --kv-cache int8 is supported on CUDA only";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
@@ -49,6 +49,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
     const D = P.Drawer;
     const has_drafter = @hasDecl(P, "Drafter") and @hasDecl(P, "openDrafter");
     const DrafterPtr = if (has_drafter) ?*P.Drafter else ?*anyopaque;
+    const has_vision = @hasDecl(P, "Vision") and @hasDecl(P, "openVision");
+    const VisionPtr = if (has_vision) ?*P.Vision else ?*anyopaque;
     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
     const cuda_prefill_cap: usize = @import("native_admission.zig").max_rows;
@@ -60,6 +62,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         d: D = undefined,
         adapter: A = undefined,
         drafter: DrafterPtr = null,
+        vision: VisionPtr = null,
         drafted: L.drafted.Drafted = undefined,
         hooks: Hooks = undefined,
         store: Api.prompt_cache.Store = undefined,
@@ -264,6 +267,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.adapter = try A.init(a, e, &h.d);
             h.adapter_ready = true;
             h.hooks = .{ .adapter = &h.adapter };
+            if (has_vision) if (o.vision) |vo| {
+                const v = try platform.openVision(a, io, o.dir, e.c.hidden, vo);
+                h.vision = v;
+                h.adapter.images = .{ .ctx = v, .make = Glue.rows };
+                std.log.info("qwen4: opened the image tower (image_tokens={d}, max_images={d})", .{ vo.image_tokens, vo.max_images });
+            };
             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
             h.store_ready = true;
             if (o.keep) |n| h.store.most = @intCast(n);
@@ -293,12 +302,34 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             state.pos = 1;
             h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.o.effectivePrefillStep()), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.fitq != null) (if (e.o.kv_int8) "Qwen4 MoE, FITQ 1.0 A8 weights, int8 KV" else "Qwen4 MoE, FITQ 1.0 A8 weights") else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
+            if (has_vision) if (h.vision) |v| {
+                h.host.info_.vision = P.offerVision(v, o.vision.?);
+            };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
             try h.host.start();
             h.started = true;
             return .{ .engine = h.host.engine(), .ctx = h, .close = close, .halt = halt };
         }
+        const Glue = if (has_vision) struct {
+            fn rows(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32, images: @FieldType(L.Stream, "images"), from: usize) anyerror!A.Held {
+                const v: *P.Vision = @ptrCast(@alignCast(ctx));
+                var r = try v.rows(a, ids, images, from);
+                errdefer r.deinit();
+                const media = try a.alloc(i32, 2 + r.pos.len);
+                media[0] = @intCast(ids.len);
+                media[1] = r.delta;
+                @memcpy(media[2..], r.pos);
+                a.free(r.pos);
+                // TF_QWEN4_FLAT_POS=1: plain row positions for image rows (a diagnostic; the model is trained on M-RoPE)
+                const flat = if (std.c.getenv("TF_QWEN4_FLAT_POS")) |x| x[0] == '1' else false;
+                return .{ .feats = r.feats, .src = r.src, .width = r.width, .media = if (flat) blk: {
+                    media[0] = 0;
+                    media[1] = 0;
+                    break :blk a.realloc(media, 2) catch media[0..2];
+                } else media };
+            }
+        } else struct {};
         fn healthy(p: *anyopaque) bool {
             const h: *Self = @ptrCast(@alignCast(p));
             return h.e.?.healthy() and h.p.?.healthy();
@@ -306,10 +337,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
             return switch (err) {
                 error.Qwen4Context => "the prompt and reply exceed --context",
-                error.Qwen4TextOnly => "Qwen4 serves text only",
+                error.Qwen4TextOnly => "Qwen4 serves text only unless started with --vision",
+                error.Qwen4ImageRows => "Qwen4 image rows do not match the prompt chunk",
                 error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
-                else => null,
+                else => if (has_vision) P.Vision.explain(err) else null,
             };
         }
         fn halt(p: *anyopaque, why: []const u8) void {
@@ -360,6 +392,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.d.deinitDrained();
                 h.drawer_ready = false;
             }
+            if (has_vision) if (h.vision) |v| {
+                v.deinit();
+                h.vision = null;
+            };
             if (h.e) |e| {
                 try e.close();
                 h.e = null;

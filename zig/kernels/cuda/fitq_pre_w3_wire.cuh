@@ -1,34 +1,35 @@
+#include "tf_pdl.cuh"
 // Direct-from-sW FITQ prefill kernel entrypoints (<= 49.5 KiB SMEM, occ >= 2 sm_80/86, 0 spills sm_80/86).
 #pragma once
 #include "fitq_dense_w3.cuh"
 
 // ===== Dense Prefill: Upgraded 8w 2x4 (1-pass st_cs4 BF16 epilogue + L2 CTA swizzle, 48 KiB, occ=2) =====
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre1c_w3(
-    const tf_fitq::Seg* segs, int nseg, int rows, const uint4* tab, int nch2) {
+    const tf_fitq::Seg* segs, int nseg, int rows, const uint4* tab, int nch2) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_2x4_body<tf_fitq::V_FULL, false>(segs, nseg, rows, tab, nch2);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre1c_w3_sums(
-    const tf_fitq::Seg* segs, int nseg, int rows, const uint4* tab, int nch2) {
+    const tf_fitq::Seg* segs, int nseg, int rows, const uint4* tab, int nch2) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_2x4_body<tf_fitq::V_ACC, false>(segs, nseg, rows, tab, nch2);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_direct_w3(
-    const tf_fitq::Seg* segs, int nseg, int rows) {
+    const tf_fitq::Seg* segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_2x4_body<tf_fitq::V_FULL, true>(segs, nseg, rows, nullptr, 0);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_direct_w3_sums(
-    const tf_fitq::Seg* segs, int nseg, int rows) {
+    const tf_fitq::Seg* segs, int nseg, int rows) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_2x4_body<tf_fitq::V_ACC, true>(segs, nseg, rows, nullptr, 0);
 }
 
 // ===== Dense Narrow-N / Large-K Split-K (non-atomic int4 slices, 48 KiB, occ=2) =====
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre1c_sk_w3(
     const tf_fitq::Seg* segs, int nseg, int rows, const uint4* tab, int nch2,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_splitk_2x4_body<false>(segs, nseg, rows, tab, nch2, nsplits, sk_buf, sk_cnt);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_sk_w3(
     const tf_fitq::Seg* segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_splitk_2x4_body<true>(segs, nseg, rows, nullptr, 0, nsplits, sk_buf, sk_cnt);
 }
 
@@ -60,7 +61,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_sk_w3(
 
 #define TF_W3_PRE4_KERN(NAME, MB, SW) \
     extern "C" __global__ void __launch_bounds__(128, MB) NAME##_rf( \
-        const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) { \
+        const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si = int(blockIdx.x) / per_u; \
         if (si >= nseg) return; \
@@ -72,7 +73,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_sk_w3(
     } \
     extern "C" __global__ void __launch_bounds__(128, MB) NAME##_out( \
         const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u, \
-        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { \
+        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si = int(blockIdx.x) / per_u; \
         if (si >= nseg) return; \
@@ -111,7 +112,7 @@ TF_W3_PRE4_KERN(tf_fitq_pre4_mix_w3,    4, TF_W3_PRE4_SW_ALL)
 
 #define TF_W3_PRE8_KERN(NAME, SW) \
     extern "C" __global__ void __launch_bounds__(256, 2) NAME##_rf( \
-        const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, const int* off_p, int per_u) { \
+        const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, const int* off_p, int per_u) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si_l = int(blockIdx.x) / per_u; \
         if (si_l >= nseg) return; \
@@ -124,7 +125,7 @@ TF_W3_PRE4_KERN(tf_fitq_pre4_mix_w3,    4, TF_W3_PRE4_SW_ALL)
     } \
     extern "C" __global__ void __launch_bounds__(256, 2) NAME##_out( \
         const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, const int* off_p, int per_u, \
-        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { \
+        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si_l = int(blockIdx.x) / per_u; \
         if (si_l >= nseg) return; \
@@ -684,16 +685,16 @@ FQ_DEV void gpre_dense_w3_direct_sk_body(const SegTab& segs, int nseg, int rows,
 
 #define TF_W3_DENSE_DIRECT(NAME, DEC) \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_w3_direct_##NAME( \
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gpre_dense_w3_direct_body<tf_fitq::DEC, tf_fitq::V_FULL>(segs, nseg, rows); \
     } \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_w3_direct_##NAME##_sums( \
-        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { TF_PDL_TOP(); \
         tf_fitq::gpre_dense_w3_direct_body<tf_fitq::DEC, tf_fitq::V_ACC>(segs, nseg, rows); \
     } \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_w3_sk_##NAME( \
         const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, \
-        int nsplits, int* sk_buf, unsigned* sk_cnt) { \
+        int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP(); \
         tf_fitq::gpre_dense_w3_direct_sk_body<tf_fitq::DEC>(segs, nseg, rows, nsplits, sk_buf, sk_cnt); \
     }
 
@@ -709,7 +710,7 @@ TF_W3_DENSE_DIRECT(plain8, T8)
 // ===== Uniform-code MoE Prefill: 4-warp 4x1 direct-from-sW (30.5 KiB t2..t6 / 36.5 KiB all8, fused scatter) =====
 #define TF_W3_PRE4_UNI_KERN(NAME, MB, SW) \
     extern "C" __global__ void __launch_bounds__(128, MB) NAME##_rf( \
-        const tf_fitq::Seg* segs, int code_id, const int* live, int per_u) { \
+        const tf_fitq::Seg* segs, int code_id, const int* live, int per_u) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si = int(blockIdx.x) / per_u; \
         if (si >= nseg) return; \
@@ -721,7 +722,7 @@ TF_W3_DENSE_DIRECT(plain8, T8)
     } \
     extern "C" __global__ void __launch_bounds__(128, MB) NAME##_out( \
         const tf_fitq::Seg* segs, int code_id, const int* live, int per_u, \
-        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { \
+        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { TF_PDL_TOP(); \
         if (per_u <= 0) return; \
         const int nseg = *live, si = int(blockIdx.x) / per_u; \
         if (si >= nseg) return; \
@@ -1061,7 +1062,7 @@ FQ_DEV void gpre_dense_w3_4w64_body(const SegTab& segs, int nseg, int rows,
 #define TF_W3_DENSE_4W64(NAME, DEC) \
     extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w64_##NAME( \
         const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows, \
-        int nsplits, int* sk_buf, unsigned* sk_cnt) { \
+        int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP(); \
         tf_fitq::gpre_dense_w3_4w64_body<tf_fitq::DEC>(segs, nseg, rows, nsplits, sk_buf, sk_cnt); \
     }
 
@@ -1225,26 +1226,26 @@ FQ_DEV void gpre_dense_w3_4w_dyn_body(
 
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w16_t5(
     const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_4w_dyn_body<tf_fitq::Fq10T5, 2>(segs, nseg, rows, nsplits, sk_buf, sk_cnt);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w16_t6(
     const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_4w_dyn_body<tf_fitq::Fq10T6, 2>(segs, nseg, rows, nsplits, sk_buf, sk_cnt);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w32_t5(
     const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_4w_dyn_body<tf_fitq::Fq10T5, 4>(segs, nseg, rows, nsplits, sk_buf, sk_cnt);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w32_t6(
     const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_4w_dyn_body<tf_fitq::Fq10T6, 4>(segs, nseg, rows, nsplits, sk_buf, sk_cnt);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_pre_w3_4w32_plain8(
     const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows,
-    int nsplits, int* sk_buf, unsigned* sk_cnt) {
+    int nsplits, int* sk_buf, unsigned* sk_cnt) { TF_PDL_TOP();
     tf_fitq::gpre_dense_w3_4w_dyn_body<tf_fitq::T8, 4>(segs, nseg, rows, nsplits, sk_buf, sk_cnt);
 }

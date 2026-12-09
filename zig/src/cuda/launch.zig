@@ -83,7 +83,9 @@ pub const Config = struct {
 };
 
 /// cuLaunchKernel for plain launches, cuLaunchKernelEx when a cluster, PDL or cooperative attribute is set.
-pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
+pub fn launch(f: Function, cfg_in: Config, stream: Stream, args: *Args) Error!void {
+    var cfg = cfg_in;
+    if (f.pdl and !cfg.cooperative) cfg.pdl = true;
     try cfg.validate();
     const d = f.d;
     const g = cfg.grid;

@@ -144,6 +144,14 @@ pub fn runU1(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Layer, 
         a2p.add(@as(i32, @intCast(c.topk)));
         a2p.add(gu_sc);
         a2p.add(dn_sc);
+        if (e.u1_2phase_w8_fn) |f8| {
+            const off = if (@import("sys").c.getenv("TF_MOE_W8")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+            if (!off and @as(u64, k.sms) * e.u1_2phase_w8_occ >= 128) {
+                const lr = if (@import("sys").c.getenv("TF_MOE_LOCALROT")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+                if (lr) if (e.u1_2phase_w8lr_fn) |flr| return launch.launch(flr, .{ .grid = .{ .x = 128, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a2p);
+                return launch.launch(f8, .{ .grid = .{ .x = 128, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a2p);
+            }
+        }
         return launch.launch(e.u1_2phase_128_fn, .{ .grid = .{ .x = 128, .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a2p);
     }
     if (fd) {
